@@ -78,6 +78,11 @@ NIL_WORD = re.compile(r"[\s:;£=-]*(?:nil|none)\b", re.I)
 NOTE_REF = re.compile(r"\s*(?:[1-9]|[1-3]\d|40)\s*")
 BIG = re.compile(r"\d[,.]\d{3}|\(\s*\d|\d{3}")  # a money-shaped number: grouped, bracketed or 3+ digits
 TRAILING_O = re.compile(r"\s([Oo0]+)\s*$")  # "Total currentassets: O"
+LABEL_NUMBER = re.compile(r"\s(\(?[§$]?\d[\d,.]*\)?)\s*$")  # "TURNOVER 12,524": this year merged into the label
+FIVE = re.compile(r"(?<![^\s(])[§$](?=\d)")  # "§4,596", "$1,224": OCR for a leading 5
+BRACKET_ONE = re.compile(r"(?<=\d)\](?!\d)")  # "43]": OCR for 431
+PERIOD_CELL = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+                         r"|year\s*ended|period\s*ended|year\s*to\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b", re.I)
 
 
 def to_number(tok: str, money: bool = True) -> float | None:
@@ -98,12 +103,15 @@ def to_number(tok: str, money: bool = True) -> float | None:
 
 def clean_cell(cell: str) -> str:
     """Drop a merged year heading ("2021 £ 2,306") and a note number before the value ("7 (5,590)"),
-    read l/I between digits as 1, and join space-separated thousands ("71 761")."""
-    s = cell.strip()
+    read § or $ before a digit as 5, l/I between digits and ] after digits as 1, and join
+    space-separated thousands ("71 761")."""
+    s = FIVE.sub("5", cell.strip())
     m = MERGED_YEAR.match(s)
     if m:
         s = s[m.end():]
     s = L_FOR_ONE.sub("1", s)
+    if "(" not in s:  # "(1,234]" is a misread closing bracket, not a 1
+        s = BRACKET_ONE.sub("1", s)
     m = NOTE_IN_CELL.match(s)
     if m:
         s = s[m.end():]
@@ -114,7 +122,7 @@ def cell_value(cell: str, money: bool = True) -> tuple[float | None, str]:
     """(value, status) of a table cell; status parsed, nil, or "" for no value. Stray OCR marks
     around digits are ignored."""
     s = clean_cell(cell)
-    if not s:
+    if not s or PERIOD_CELL.search(s):  # "Year Ended 31 March2018", "31/03/2019": a heading, not a value
         return None, ""
     if NIL_CELL.fullmatch(s) or O_ZERO.fullmatch(s):
         return 0.0, "nil"
@@ -369,7 +377,15 @@ def wanted(ctx: dict, f: str) -> bool:
 
 
 def cost_table(table: dict) -> bool:
-    return any("£" in raw or STAFF_COSTS.search(squash(raw)) for _, _, raw in table["rows"])
+    """£ or staff-cost words in the table, counted from the employees heading row when the table has
+    one (staff costs above it in the same table do not count)."""
+    return any("£" in raw or STAFF_COSTS.search(squash(raw)) for _, _, raw in table["rows"][table.get("emp_from", 0):])
+
+
+def start_emp_section(table: dict, ctx: dict) -> None:
+    """An employees heading row with no count (rows[-1]): a new section of the table starts there."""
+    table["emp_from"], table["emp"] = len(table["rows"]) - 1, []
+    ctx["pending"], ctx["follows"] = EMP_WINDOW, FOLLOWS_WINDOW
 
 
 def current_assets_block(ctx: dict, field: str | None, lab: str, val: tuple | None) -> None:
@@ -407,7 +423,8 @@ def is_total_label(lab: str) -> bool:
 
 def breakdown_row(table: dict, ctx: dict, lab: str, cells: list[str], start: int, s: str) -> None:
     """A row of a staff-numbers table under an employees label: a total / average / number /
-    unlabelled row is the count; category rows are summed when the table ends (finish_breakdown).
+    unlabelled row is the count (high when labelled average, or when two or more category rows
+    above it sum to it within 1%); category rows are summed when the table ends (finish_breakdown).
     Money-shaped counts (comma-grouped, over 5,000) spoil the table."""
     ev = row_value(cells, start, table, money=False)
     if ev is None:
@@ -416,7 +433,9 @@ def breakdown_row(table: dict, ctx: dict, lab: str, cells: list[str], start: int
     ok = valid_emp(ev[0]) and ev[0] <= BREAKDOWN_MAX and not re.search(r"\d,\d{3}", s)
     if is_total_label(lab):
         if ok and not cost_table(table):
-            take(ctx, EMPLOYEES, ev[0], ev[1], s, "high" if lab.startswith("average") else "review")
+            cats = [r[0] for r in rec if r]
+            agree = len(cats) >= 2 and None not in rec and abs(sum(cats) - ev[0]) <= max(1.0, 0.01 * ev[0])
+            take(ctx, EMPLOYEES, ev[0], ev[1], s, "high" if lab.startswith("average") or agree else "review")
         return
     rec.append((ev[0], s) if ok else None)
 
@@ -449,6 +468,11 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
     m = TRAILING_O.search(cells[li])
     if m and field_label(NOTES_AFFIX.sub("", squash(cells[li][:m.start()]))):  # "Total currentassets: O|O|"
         cells = cells[:li] + [cells[li][:m.start()], m.group(1)] + cells[li + 1:]
+    m = LABEL_NUMBER.search(cells[li])
+    if m and BIG.search(m.group(1)) and not YEAR.fullmatch(m.group(1).strip("()")) and not DATE.search(m.group(1)):
+        head = squash(cells[li][:m.start()])
+        if field_label(NOTES_AFFIX.sub("", head)) or EMP_LABEL.search(head):  # "|TURNOVER 12,524|2,852|"
+            cells = cells[:li] + [cells[li][:m.start()], m.group(1)] + cells[li + 1:]
     start = li + 1
     label = squash(cells[li])
     lab = NOTES_AFFIX.sub("", label)
@@ -462,9 +486,12 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
     years = header_years(cells, start)
     if years and (len({y for _, y in years}) > 1 or not field_label(lab)):
         set_years(table, years, len(cells), ctx["year"])
+        if table.get("emp"):  # a heading row ends an employees section
+            finish_breakdown(table, ctx)
+            table["emp"] = []
         table["rows"].append(("hdr", None, s))
         if EMP_LABEL.search(label):
-            ctx["pending"] = EMP_WINDOW
+            start_emp_section(table, ctx)
         return
     merged = merged_years(cells, start)
     if merged:
@@ -483,7 +510,7 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
             if ev and valid_emp(ev[0]):
                 take(ctx, EMPLOYEES, ev[0], ev[1], s, "high")
             else:
-                ctx["pending"], ctx["follows"] = EMP_WINDOW, FOLLOWS_WINDOW
+                start_emp_section(table, ctx)
         elif ctx["pending"] > 0 or ctx["follows"] > 0:
             breakdown_row(table, ctx, lab, cells, start, s)
     if val is None or field is None or not wanted(ctx, field):

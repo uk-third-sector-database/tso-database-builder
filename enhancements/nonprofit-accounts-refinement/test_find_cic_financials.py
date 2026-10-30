@@ -16,7 +16,7 @@ def test_number_parser():
     assert to_number("97,477107,388") is None
     assert to_number("-81") == -81
     assert cell_value("6,815 «") == (6815, "parsed")
-    assert cell_value("§5,008") == (5008, "parsed")
+    assert cell_value("§5,008") == (55008, "parsed")  # § before a digit is OCR for 5 (Round 5)
     assert cell_value("8286 L") == (8286, "parsed")
     assert cell_value("-") == (0, "nil")
     assert cell_value("2021 £ 2,306") == (2306, "parsed")
@@ -297,8 +297,8 @@ STAFF_LABEL = "The average monthly number of employees, including the directors,
 def test_staff_breakdown_takes_total_not_first_category():  # 08041420, 2018
     rows = ("||2018 No.|2017 No.|\n|---|---|---|\n|Staffworking directlywith service users|699|569|\n"
             "|Administrative and other staff|40|30|\n")
-    found = extract(STAFF_LABEL + rows + "||739|599|\n")
-    assert value(found, EMPLOYEES) == 739 and found[EMPLOYEES]["confidence"] == "review"
+    found = extract(STAFF_LABEL + rows + "||739|599|\n")  # categories 699 + 40 confirm the total
+    assert value(found, EMPLOYEES) == 739 and found[EMPLOYEES]["confidence"] == "high"
     found = extract(STAFF_LABEL + rows + "\nPage 23\n")  # made up: no total row, so the categories are summed
     assert value(found, EMPLOYEES) == 739 and found[EMPLOYEES]["confidence"] == "review"
     costs = ("Staff costs were as follows: \n\n||2018 £|2017 £|\n|---|---|---|\n"
@@ -336,3 +336,27 @@ def test_small_turnover_is_review():  # real rows from the validator's spot-chec
     for row in ("|Turnover|Note 2|2014 £|2013 £|", "|Total Income|6 95|4,000 00|"):
         found = extract(row + "\n")
         assert 0 < value(found, TURNOVER) < 100 and found[TURNOVER]["confidence"] == "review"
+
+
+# ---------- Round 5 regressions (snippets real, dev split, unless marked made up) ----------
+def test_section_sign_and_dollar_read_as_five():
+    assert value(extract("|Sales|\u00a74,596|40,752|\n"), TURNOVER) == 54596  # 07982320, 2018
+    assert value(extract("|Net current assets (liabilities)||$1,224|51,564|\n"), NCA) == 51224
+
+
+def test_current_year_merged_into_label():
+    assert value(extract("|TURNOVER 12,524|2,852|\n"), TURNOVER) == 12524  # 11191725, 2022
+    assert value(extract("|NET CURRENT ASSETS 3,274|2,477|\n"), NCA) == 3274  # made up variant
+
+
+def test_employee_heading_with_date_cells():  # 06762290, 2018
+    doc = ("| Social security costs|1,763,055|1,757,671|\n|Pension costs|2,452,818|2,473,678|\n"
+           "||22,461,813|22,417,175|\n"
+           "|Average number of persons employed|Year Ended 31 March2018|Year Ended 31 March 2017|\n"
+           "|Administration|52|48|\n|Pravision of social care|102|114|\n"
+           "|Pravision of community healthcare|428|43]|\n||582|593|\n"
+           "||Year Ended 31 March 2018|Year Ended 31 March 2017|\n|Directors’ emoluments|£|£|\n")
+    found = extract(doc)
+    assert value(found, EMPLOYEES) == 582 and found[EMPLOYEES]["confidence"] == "high"
+    assert cell_value("43]") == (431, "parsed")
+    assert cell_value("Year Ended 31 March2018") == (None, "")
