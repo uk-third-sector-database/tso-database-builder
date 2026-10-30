@@ -1,11 +1,11 @@
-# CIC accounts refinement: evaluation set and scorer
+# CIC accounts refinement: evaluation set, scorer and extractor
 
 Standalone enhancement (not part of the builder). Groundwork for a rules-based (regex, no language
 model) extractor that reads the OCR'd markdown accounts of Community Interest Companies in the
 local Braw corpus and extracts five figures: `turnover_gross_operating_revenue`, `current_assets`,
 `creditors_due_within_one_year`, `net_current_assets_liabilities`,
-`average_number_employees_during_period`. This round builds the evaluation set and the scorer
-only; the extractor comes next.
+`average_number_employees_during_period`. Three scripts: the evaluation set
+(`build_study_set.py`), the scorer (`score.py`) and the extractor (`find_cic_financials.py`).
 
 ## Run
 
@@ -15,6 +15,14 @@ Dependencies are the builder's own (`../../requirements.txt`, pandas), run throu
     uv run --with-requirements ../../requirements.txt python score.py EXTRACTION.csv            # dev split
     uv run --with-requirements ../../requirements.txt python score.py EXTRACTION.csv --split test   # final check only
     uv run --with-requirements ../../test-requirements.txt pytest test_score.py
+
+Extractor (writes `output/extraction.csv`; `--split dev|test|all`, default all; `--limit N --seed S`
+for a random sample; `--workers N`, default CPUs - 1), then score it:
+
+    uv run --with-requirements ../../requirements.txt python find_cic_financials.py --split dev --limit 2000
+    uv run --with-requirements ../../requirements.txt python find_cic_financials.py
+    uv run --with-requirements ../../requirements.txt python score.py output/extraction.csv
+    uv run --with-requirements ../../test-requirements.txt pytest test_find_cic_financials.py
 
 ## Inputs (all read-only, each a command-line option)
 
@@ -64,3 +72,17 @@ are optional.
 The split is fixed per company (sha256 of the company number; 20% test), so all years of a
 company sit on one side. Build and tune the extractor on dev only. Score test once, with
 `--split test`, when the extractor is final; no error lists are written for test.
+
+## Extractor rules (`find_cic_financials.py`)
+
+Pure Python rules, no language model. Per document: the text from the CIC34 community interest
+report onward is dropped (a heading, a line that is only the report title, or the Regulator's
+"PART 1 - GENERAL DESCRIPTION", counted only after the first balance-sheet line). Table rows and
+plain lines are matched by their label squashed to lowercase letters; the first labelled row with
+a value wins. This year's figure is the first number after the label and notes column (the last
+when the year heading runs prior year first). Brackets, even split across cells, mean negative;
+`-`, `nil` and 0 are status `nil`. Creditors are given as a positive amount; net current
+liabilities are negative. An unlabelled row just above the creditors row is read as total current
+assets. Current assets - creditors = net current assets decides confidence: a match is `high`, a
+single missing figure is `derived`, a mismatch leaves all three `review`. Turnover and employees
+are `high` when found by an explicit label.
