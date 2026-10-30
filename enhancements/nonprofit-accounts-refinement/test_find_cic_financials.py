@@ -1,7 +1,6 @@
 """Checks for find_cic_financials (no data files). Snippets marked "real" are verbatim from dev-split
 documents; the rest are made up."""
-from find_cic_financials import (CA, CR, EMPLOYEES, NCA, TURNOVER, accounts_lines, cell_value, extract, layout_of,
-                                 to_number)
+from find_cic_financials import CA, CR, EMPLOYEES, NCA, TURNOVER, cell_value, extract, layout_of, to_number
 
 
 def value(found: dict, f: str):
@@ -95,19 +94,6 @@ def test_prose_employees():
     assert value(found, EMPLOYEES) == 46
 
 
-def test_cic34_cut_when_switched_on():
-    doc = ("Our Community Interest Company Report is attached.\n"  # passing mention: no cut
-           "|Net current assets||500|\n\n"
-           "# COMMUNITY INTEREST ANNUAL REPORT\n"
-           "|Numberof ex-homeless employees|30|\n"
-           "The average number of employees during the year was 12.\n")
-    assert len(accounts_lines(doc, cut=True)) == 3
-    assert len(accounts_lines(doc)) == 6  # cut off by default: whole document
-    found = extract(doc, cut=True)
-    assert value(found, NCA) == 500
-    assert EMPLOYEES not in found
-
-
 def test_identity_derive():
     doc = ("||2022|2021|\n"
            "|Total current assets|100|90|\n"
@@ -144,14 +130,13 @@ def test_prior_year_first_heading():
 
 
 # ---------- Round 2 regressions (snippets real, dev split, unless marked made up) ----------
-def test_cut_ignores_contents_entry():  # 12438544, 2025: report named in the contents list
+def test_first_match_wins_over_later_report():  # 12438544, 2025; the report's last line is made up
     doc = ("#### Contents of the Financial Statements\n\nBalance sheet\n\n### Community Interest Report\n\n"
            "### Profit And Loss Account\n\n||2025|2024|\n|---|---|---|\n||£|£|\n|Turnover:|1,416|12,491|\n\n"
            "## 2. Employees\n\n||2025|2024|\n|---|---|---|\n|Averagenumberofemployeesduringtheperiod|0|0|\n\n"
-           "# COMMUNITY INTEREST ANNUAL REPORT\n")
-    for cut in (True, False):
-        found = extract(doc, cut=cut)
-        assert value(found, TURNOVER) == 1416 and value(found, EMPLOYEES) == 0
+           "# COMMUNITY INTEREST ANNUAL REPORT\n\nThe average number of employees during the year was 12.\n")
+    found = extract(doc)
+    assert value(found, TURNOVER) == 1416 and value(found, EMPLOYEES) == 0
 
 
 def test_letter_o_for_zero_and_l_for_one():
@@ -228,13 +213,80 @@ def test_staff_costs_total_is_not_employees():  # total row real, the rest made 
 def test_employees_ocr_stem_and_as_follows():
     line = "Average number of employces, including directors, during the year was as follows: 7 (2022: 7) ;\n"
     assert value(extract(line), EMPLOYEES) == 7
-    found = extract("Average number of employees during the year was as follows:\n\n12\n")  # made up
-    assert value(found, EMPLOYEES) == 12 and found[EMPLOYEES]["confidence"] == "review"
+    found = extract("Average number of employees during the year was as follows:\n\n7 (2022: 7)\n")  # made up
+    assert value(found, EMPLOYEES) == 7 and found[EMPLOYEES]["confidence"] == "review"
 
 
 def test_employees_one_row_tables():
     head = "||2025|2024|\n|---|---|---|\n"
     assert value(extract(head + "|Averagenumberofemployeesduringtheperiod|1|||\n"), EMPLOYEES) == 1
     assert value(extract(head + "|Averagenumberofemployeesduringtheperiod|0|0|\n"), EMPLOYEES) == 0
+
+
+# ---------- Round 3 regressions (snippets real, dev split, unless marked made up) ----------
+def test_creditors_label_split_over_two_rows():
+    doc = "|Creditors: amounts falling due||||||\n|within one year|8|( 650)||( 5,040)||\n"  # 05507003, 2022
+    assert value(extract(doc), CR) == 650
+    doc = "|Creditors: amounts fallingdue||||||\n|within one year||( 936)||( 2,930)||\n"
+    assert value(extract(doc), CR) == 936
+    doc = ("|||201|8|2017||\n|---|---|---|---|---|---|\n||Notes|£|£|£|£|\n"  # 09821044, 2018
+           "|Current assets||||||\n|Debtors|4|12,350||21,494||\n|Cash at bank and in hand||1,257,464||737,261||\n"
+           "|||1,269,814||758,755||\n|Creditors:amountsfallingduewithinone||||||\n| year|5|(261,741)||(312,613)||\n"
+           "|Net current assets|||1,008,073||446,142|\n")
+    found = extract(doc)
+    assert (value(found, CA), value(found, CR), value(found, NCA)) == (1269814, 261741, 1008073)
+    assert all(found[f]["confidence"] == "high" for f in (CA, CR, NCA))
+
+
+def test_current_assets_from_components():
+    doc = ("||Notes|2017|2016|\n|---|---|---|---|\n|||£|£|\n|Current assets||||\n"  # 03391867, 2017
+           "|Cash atbank and inhand||13,980|12,155|\n|||13,980|12,155|\n"
+           "|Net current assets (liabilities)||13,980|12,155|\n|Total assets less current liabilities||13,980|12,155|\n")
+    found = extract(doc)
+    assert (value(found, CA), value(found, CR), value(found, NCA)) == (13980, 0, 13980)
+    assert found[CA]["status"] == "derived" and found[CR]["status"] == "derived"
+    doc = ("||Notes|2012 £|\n|---|---|---|\n|Current assets|||\n|Debtors||l|\n"  # SC407358, 2012
+           "|Cash at bank and in hand||730|\n|||731|\n|Netcurrent assets (liabilities)||731|\n")
+    assert value(extract(doc), CA) == 731
+    doc = ("|Current assets|||\n|Debtors||500|\n|Cash at bank||1,500|\n"  # made up: confirmed by two figures
+           "|Creditors: amounts falling due within one year||(600)|\n|Net current assets||1,400|\n")
+    found = extract(doc)
+    assert value(found, CA) == 2000 and found[CA]["status"] == "derived"
+    assert all(found[f]["confidence"] == "high" for f in (CA, CR, NCA))
+
+
+def test_leading_one_repair_only_on_template():  # 11865537, 2020 (layout "other")
+    doc = ("||Notes|2020 £|\n|---|---|---|\n|Current Assets||14,000|\n|Prepayments and accrued income||1,000|\n"
+           "|Creditors: amounts falling due within one year||(12,600)|\n|Net current assets (liabilities)||2,400|\n")
+    found = extract(doc)
+    assert value(found, NCA) == 2400 and found[NCA]["confidence"] == "review"
+
+
+def test_employees_lookahead_counts_not_page_numbers():
+    doc = ("The average number of persons, including directors, employed by the company during the year was "
+           "as follows: \n\n2019 Number \n\nEmployees 2 \n")  # 11457528, 2019
+    assert value(extract(doc), EMPLOYEES) == 2
+    doc = ("The average monthly number of persons (excluding directors) employed by the company during the year "
+           "was: \n\n<!-- Start of picture text -->\n2020 2019<br>Number Number<br>Total 1 1<br>"
+           "<!-- End of picture text -->\n")  # 01619887, 2020
+    assert value(extract(doc), EMPLOYEES) == 1
+    for junk in ("-6-", "4", "Page 21"):  # page numbers after the label (made up layout)
+        assert EMPLOYEES not in extract("The average number of employees during the year was:\n\n" + junk + "\n")
+
+
+def test_header_quirks_do_not_shift_the_column():
+    doc = ("||201|8|20|17|\n|---|---|---|---|---|\n||Note £|£|£|£|\n|Current assets|||||\n"  # 07539715, 2018
+           "|Debtors|6 160,911||21,809||\n|Cash at bank and in hand|4,828,747||839,487||\n||1,989,658||861,296||\n"
+           "|Creditors: amounts falling due within one year|7 (1,151,207)||(451,375)||\n"
+           "|Net current assets||838,451||409,921|\n")
+    assert value(extract(doc), CR) == 1151207
+    doc = ("|| ~ Lee|Notes|£ ‘|£|¢€|£|\n|CREDITORS .||é|,|||\n"  # 07983000, 2022
+           "|Amounts falling due within one year ~|8|36,507||65,010|;|\n")
+    assert value(extract(doc), CR) == 36507
+    doc = ("|||Notes|2022 £|2021 £|\n|---|---|---|---|\n"  # 11421110, 2022
+           "|Creditors: amounts falling due within oneyear|7|(234,525)|(116,064)|\n"
+           "|Net current liabilities||(81,959)|(4,075)|\n")
+    found = extract(doc)
+    assert value(found, NCA) == -81959 and value(found, CR) == 234525
 
 

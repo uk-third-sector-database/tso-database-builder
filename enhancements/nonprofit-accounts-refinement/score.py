@@ -41,20 +41,33 @@ def rate(a: int, b: int) -> float:
     return round(a / b, 4) if b else math.nan
 
 
-def field_metrics(ours: pd.Series, truth: pd.Series, employees: bool) -> dict:
-    """Coverage, exact, near and sign errors on rows with a truth value."""
+def field_metrics(ours: pd.Series, truth: pd.Series, employees: bool, high: pd.Series | None = None) -> dict:
+    """Coverage, exact, near and sign errors on rows with a truth value; plus the exact rate among
+    rows where our value has high confidence."""
+    high = pd.Series(False, index=ours.index) if high is None else high
     t = truth.notna()
     filled = t & ours.notna()
     ex = t & exact(ours, truth, employees)
     sign = t & exact(-ours, truth, employees) & ~ex  # right magnitude, wrong sign
     n_t, n_f, n_ex = int(t.sum()), int(filled.sum()), int(ex.sum())
     n_near = int((t & near(ours, truth)).sum())
+    n_high = int((filled & high).sum())
     return {"n_truth": n_t, "n_filled": n_f, "coverage": rate(n_f, n_t),
             "n_exact": n_ex, "exact_rate": rate(n_ex, n_t), "n_near": n_near, "near_rate": rate(n_near, n_t),
-            "n_sign_error": int(sign.sum()), "match_rate_filled": rate(n_ex, n_f)}
+            "n_sign_error": int(sign.sum()), "match_rate_filled": rate(n_ex, n_f),
+            "n_high": n_high, "exact_rate_high": rate(int((ex & high).sum()), n_high)}
 
 
-def versus_product(ours: pd.Series, cur: pd.Series, truth: pd.Series, employees: bool) -> dict:
+def versus_product(ours: pd.Series, cur: pd.Series, truth: pd.Series, employees: bool,
+                   high: pd.Series | None = None) -> dict:
+    """versus_counts on all rows, then (prefixed high_) on rows where our value has high confidence."""
+    high = pd.Series(False, index=ours.index) if high is None else high
+    out = versus_counts(ours, cur, truth, employees)
+    out.update({f"high_{k}": v for k, v in versus_counts(ours[high], cur[high], truth[high], employees).items()})
+    return out
+
+
+def versus_counts(ours: pd.Series, cur: pd.Series, truth: pd.Series, employees: bool) -> dict:
     """On PDF-route product rows: where we add a value the product lacks, and who is right when
     both have a value and disagree."""
     blank_fill = cur.isna() & ours.notna()
@@ -108,12 +121,12 @@ def score(d: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     acc, vs = [], []
     pdf = d["source_dataset"] == "pdf_extraction"
     for f in FIELDS:
-        ours, emp = num(d[f]), f == EMPLOYEES
+        ours, emp, high = num(d[f]), f == EMPLOYEES, d[f"{f}_confidence"] == "high"
         for src in SOURCES:
             if f"{src}_{f}" in d:
-                acc.append({"field": f, "source": src, **field_metrics(ours, num(d[f"{src}_{f}"]), emp)})
+                acc.append({"field": f, "source": src, **field_metrics(ours, num(d[f"{src}_{f}"]), emp, high)})
         vs.append({"field": f, "source": "versus_product",
-                   **versus_product(ours[pdf], num(d.loc[pdf, f"cur_{f}"]), truth_of(d[pdf], f), emp)})
+                   **versus_product(ours[pdf], num(d.loc[pdf, f"cur_{f}"]), truth_of(d[pdf], f), emp, high[pdf])})
     return pd.DataFrame(acc), pd.DataFrame(vs)
 
 

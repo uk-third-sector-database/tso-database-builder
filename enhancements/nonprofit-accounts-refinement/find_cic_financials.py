@@ -6,11 +6,11 @@ squashed to lowercase letters ("Netcurrentassets", "NET CURRENT ASSETS" and "Net
 assets/(liabilities)" all read alike); every field takes the first qualifying match in document
 order. The three balance-sheet figures are checked against current assets - creditors = net
 current assets: a match makes them high confidence, a few OCR misreadings are repaired when exactly
-one repair balances, and one missing figure is derived from the other two. Optionally
-(--cic34-cut on) everything from the CIC34 community interest report onward is ignored.
+one repair balances, and one missing figure is derived from the other two (current assets also
+from its component rows when the identity confirms the sum). The whole document is read.
 
 Usage: python find_cic_financials.py [--study-set output/study_set.csv] [--split dev|test|all]
-       [--limit N] [--seed 42] [--workers N] [--cic34-cut on|off] [--out output/extraction.csv]
+       [--limit N] [--seed 42] [--workers N] [--out output/extraction.csv]
 """
 from __future__ import annotations
 
@@ -38,11 +38,6 @@ SEED = 42
 
 # ---------- text preparation ----------
 PICTURE = re.compile(r"<!--\s*(?:Start|End) of picture text\s*-->|<br\s*/?>", re.I)
-BS_LINE = re.compile(r"net\s*current|current\s*(?:assets|liabilities)|w[il]th[il]n\s*one\s*year", re.I)
-CIC34_HEADING = re.compile(r"\s*#{1,6}.*?(?:community\s*interest\s*(?:company\s*)?(?:annual\s*)?report"
-                           r"|\bcic\s*-?\s*34\b)", re.I)
-CIC34_PART1 = re.compile(r"\W*part\W{0,3}1\W{0,6}general\s*description", re.I)  # Regulator's template
-CIC34_TITLE = re.compile(r"(?:cic)?communityinterest(?:company)?(?:annual)?report")  # a line that is only the title
 SEPARATOR = re.compile(r"\|[\s:|-]*-[\s:|-]*")
 # Companies House online-filing template: colon-terminated labels ("Total currentassets:")
 TEMPLATE = re.compile(r"total\s*current\s*assets\s*[:;]|net\s*current\s*assets\s*\(\s*liabilities\s*\)\s*[:;]"
@@ -57,34 +52,9 @@ def layout_of(text: str) -> str:
     return "online_template" if TEMPLATE.search(text) else "other"
 
 
-def is_cic34_start(line: str) -> bool:
-    return bool(CIC34_HEADING.match(line) or CIC34_PART1.match(line)
-                or (not line.lstrip().startswith("|") and len(line) < 80 and CIC34_TITLE.fullmatch(squash(line))))
-
-
-def is_data_line(line: str) -> bool:
-    """A balance-sheet line with a number, or a table row with two number cells or a money-shaped
-    number (not a contents row like "|Balance sheet|4|")."""
-    if not re.search(r"\d", line):
-        return False
-    if BS_LINE.search(line):
-        return True
-    s = line.strip()
-    cells = (s[1:-1] if s.endswith("|") else s[1:]).split("|")
-    return s.startswith("|") and (sum(bool(re.search(r"\d", c)) for c in cells[1:]) >= 2
-                                  or bool(re.search(r"\d,\d{3}|\(\s*\d", s)))
-
-
-def accounts_lines(text: str, cut: bool = False) -> list[str]:
-    """Lines of the document, picture text opened up (<br> = new line). With cut, everything from
-    the first CIC34 heading after the first figures line is dropped (a contents entry naming the
-    report on page 1 does not cut)."""
-    lines = PICTURE.sub("\n", text.replace("**", "")).splitlines()
-    if not cut:
-        return lines
-    first = next((i for i, line in enumerate(lines) if is_data_line(line)), -1)
-    end = next((i for i in range(first + 1, len(lines)) if is_cic34_start(lines[i])), len(lines))
-    return lines[:end]
+def doc_lines(text: str) -> list[str]:
+    """Lines of the whole document, picture text opened up (<br> = new line)."""
+    return PICTURE.sub("\n", text.replace("**", "")).splitlines()
 
 
 # ---------- numbers ----------
@@ -148,6 +118,8 @@ def cell_value(cell: str, money: bool = True) -> tuple[float | None, str]:
         return None, ""
     if NIL_CELL.fullmatch(s) or O_ZERO.fullmatch(s):
         return 0.0, "nil"
+    if s in ("l", "I"):  # a lone 1 read as a letter ("|Debtors||l|")
+        return 1.0, "parsed"
     m = TOKEN.search(s)
     v = to_number(m.group(), money) if m else None
     if v is None:
@@ -262,8 +234,23 @@ COUNT_FIRST = re.compile(r"\b(?:were|was|had|employed|employs|employing)\s+(\d{1
                          r"(?:(?:full|part)[- ]time\s+|paid\s+)?(?:employees|members\s+of\s+staff|staff)\b", re.I)
 NO_EMP = re.compile(r"\bno\s+(?:paid\s+)?(?:employees|staff)\b"
                     r"|\b(?:did|does|do)\s+not\s+(?:have|employ)\s+any\s+(?:paid\s+)?(?:employees|staff)\b", re.I)
-BARE_COUNT = re.compile(r"\W*(\d{1,5}(?:\.5)?)(?![.\d])\s*(?:\([^)]*\)?)?\W*")  # "7 (2022: 7) ;"
+COUNT_SHAPED = re.compile(r"\W*(\d{1,5}(?:\.5)?)\s*\(\s*(?:19|20)\d\d\s*[:;\-–]\s*\d{1,5}(?:\.5)?\s*\)\W*")  # "7 (2022: 7) ;"
+LABEL_COUNT = re.compile(r"([A-Za-z][A-Za-z ,.'&/()-]{0,39}?)\s+(\d{1,5}(?:\.5)?)(?:\s+\d{1,5}(?:\.5)?)?\W*")  # "Total 1 1"
 STAFF_COSTS = re.compile(r"wage|salar|nationalinsurance|socialsecurity|pension")
+
+
+def lookahead_count(s: str) -> float | None:
+    """Count on a line after an employees label that had none: "7 (2022: 7)" or a short label and
+    one or two counts ("Employees 2", "Total 1 1"). Never a bare number, "-6-" or "Page 6"."""
+    m = COUNT_SHAPED.fullmatch(s)
+    n = m.group(1) if m else None
+    if n is None:
+        m = LABEL_COUNT.fullmatch(s)
+        if not m or re.search(r"page|note", m.group(1), re.I):
+            return None
+        n = m.group(2)
+    v = float(n)
+    return v if valid_emp(v) and v <= BREAKDOWN_MAX and not YEAR.fullmatch(n) else None
 
 
 def liabilities_only(label: str) -> bool:
@@ -289,7 +276,8 @@ def field_label(lab: str) -> str | None:
 
 # ---------- table rows ----------
 def new_table() -> dict:
-    return {"notes": None, "years": [], "prior_first": False, "ncells": 0, "rows": []}
+    return {"notes": None, "notes_ncells": 0, "years": [], "prior_first": False, "ncells": 0, "rows": [],
+            "carry": ""}
 
 
 def set_years(table: dict, years: list[tuple[int, int]], ncells: int, year_end: int | None) -> None:
@@ -312,8 +300,14 @@ def row_value(cells: list[str], start: int, table: dict, money: bool = True,
     money-shaped number is a note reference. A junk nil marker ("_") before two numbers is noise.
     On template current-assets / net-current-assets rows (glue_row: these carry no notes) a single
     digit in the notes position is the value's split leading digit ("2|0,140" = 20,140); the
-    unglued reading is kept as the alternative. Elsewhere the notes cell is a real note."""
+    unglued reading is kept as the alternative. Elsewhere the notes cell is a real note.
+
+    The Notes column applies only to rows with as many cells as its heading row, and not when that
+    cell holds a money-shaped number (the columns have slipped: "|7 (1,151,207)||(451,375)|")."""
     notes = table["notes"]
+    if notes is not None and (len(cells) != table["notes_ncells"]
+                              or (notes < len(cells) and BIG.search(clean_cell(cells[notes])))):
+        notes = None
     nums = []
     for i in range(start, len(cells)):
         if i != notes:
@@ -348,7 +342,7 @@ def subtotal(rows: list[tuple]) -> tuple | None:
     for lab, val, raw in reversed(rows[:-1]):
         if lab == "hdr":
             return None
-        if val is None and lab in ("", "creditors") and skipped < 2:
+        if val is None and (lab == "" or lab.startswith("creditor")) and skipped < 2:
             skipped += 1
             continue
         return (val, raw) if val is not None and lab in ("", "total", "creditors") else None
@@ -367,6 +361,21 @@ def cost_table(table: dict) -> bool:
     return any("£" in raw or STAFF_COSTS.search(squash(raw)) for _, _, raw in table["rows"])
 
 
+def current_assets_block(ctx: dict, field: str | None, lab: str, val: tuple | None) -> None:
+    """Collect this year's values of the labelled rows under the first "Current assets" heading row
+    (no value), up to the creditors or net current assets row: (sum, ended at net current assets).
+    Used only when no current-assets total is found and the identity confirms the sum."""
+    blk = ctx["ca_block"]
+    if blk is None:
+        if field == CA and val is None and CA not in ctx["found"]:
+            ctx["ca_block"] = []
+    elif isinstance(blk, list):
+        if field in (CR, NCA) or lab.startswith("creditor"):
+            ctx["ca_block"] = (sum(blk), field == NCA) if blk else "done"
+        elif val is not None and lab and not lab.startswith("total"):
+            blk.append(val[0])
+
+
 def table_row(s: str, table: dict, ctx: dict) -> None:
     cells = (s[1:-1] if s.endswith("|") and len(s) > 1 else s[1:]).split("|")
     li = label_index(cells)
@@ -376,9 +385,12 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
     start = li + 1
     label = squash(cells[li])
     lab = NOTES_AFFIX.sub("", label)
+    carry, table["carry"] = table["carry"], ""
+    if carry and lab and not field_label(lab) and field_label(carry + lab):  # label split over two rows
+        label = lab = carry + lab  # "Creditors: amounts falling due" + "within one year"
     for i in range(start, len(cells)):
         if squash(cells[i]) in ("note", "notes") and not re.search(r"\d", cells[i]):
-            table["notes"] = i
+            table["notes"], table["notes_ncells"] = i, len(cells)
 
     years = header_years(cells, start)
     if years and (len({y for _, y in years}) > 1 or not field_label(lab)):
@@ -393,10 +405,14 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
     field = field_label(lab)
     val = row_value(cells, start, table, glue_row=ctx["template"] and field in (CA, NCA))
     table["rows"].append((lab, val, s))
+    if val is None and lab and not field:
+        table["carry"] = lab
+    current_assets_block(ctx, field, lab, val)
 
     if EMPLOYEES not in ctx["found"] and "remuner" not in label:
         is_emp = bool(EMP_LABEL.search(label))
-        if is_emp or (ctx["pending"] > 0 and (lab == "" or lab.startswith("total"))):
+        if is_emp or (ctx["pending"] > 0 and (lab == "" or lab.startswith("total"))) or \
+                (ctx["follows"] > 0 and re.search(r"employ|staff|number|persons", lab)):
             ev = row_value(cells, start, table, money=False)
             ok = bool(ev) and valid_emp(ev[0])
             if ok and not is_emp:  # a breakdown total: not money, not a staff-costs table
@@ -437,9 +453,8 @@ def text_line(s: str, ctx: dict) -> None:
                 ctx["pending"], ctx["follows"] = EMP_WINDOW, FOLLOWS_WINDOW
         return
     if EMPLOYEES not in found and ctx["follows"] > 0:
-        b = BARE_COUNT.fullmatch(s)
-        if b and valid_emp(float(b.group(1))) and float(b.group(1)) <= BREAKDOWN_MAX:
-            v = float(b.group(1))
+        v = lookahead_count(s)
+        if v is not None:
             take(ctx, EMPLOYEES, v, "nil" if v == 0 else "parsed", s)
             return
     idx = [i for i, ch in enumerate(low) if "a" <= ch <= "z"]
@@ -494,25 +509,50 @@ def lead_one(v: float) -> float | None:
     return float("1" + d[1:]) * (1 if v >= 0 else -1)
 
 
-def candidates(r: dict, field: str) -> list[float]:
-    """Default reading first, then at most three repairs: the other glue reading, leading digit
-    as 1, and (net current assets only) the opposite sign."""
+def candidates(r: dict, field: str, template: bool) -> list[float]:
+    """Default reading first, then the repairs: on the online template only, the other glue
+    reading and the leading digit read as 1; for net current assets, the opposite sign."""
     out = [r["value"]]
-    extra = [r["alt"], lead_one(r["value"])] + ([-r["value"]] if field == NCA else [])
+    extra = ([r["alt"], lead_one(r["value"])] if template else []) + ([-r["value"]] if field == NCA else [])
     for c in extra:
         if c is not None and all(abs(c - o) > 0.5 for o in out):
             out.append(c)
     return out
 
 
-def reconcile(found: dict) -> None:
-    """current assets - creditors = net current assets. All three present: the combination of
-    candidate readings that balances with the fewest changes wins if it is the only one; changed
-    figures are review, unchanged high. No balancing or a tie: defaults kept, all review. Exactly
-    two present: derive the third (review)."""
+def derived(v: float, conf: str) -> dict:
+    return {"value": v, "status": "derived", "confidence": conf,
+            "raw": "derived: current assets - creditors = net current assets", "alt": None}
+
+
+def from_components(found: dict, block) -> bool:
+    """Current assets as the sum of its component rows, when no total was found: accepted if
+    sum - creditors = net current assets (all high: two parsed figures confirm it), or, with no
+    creditors row in the block, if sum = net current assets (creditors 0, both derived, review)."""
+    if CA in found or NCA not in found or not isinstance(block, tuple):
+        return False
+    total, ended_at_nca = block
+    n = found[NCA]["value"]
+    if CR in found and balances(total, found[CR]["value"], n):
+        found[CA] = derived(total, "high")
+        found[CR]["confidence"] = found[NCA]["confidence"] = "high"
+        return True
+    if CR not in found and ended_at_nca and balances(total, 0, n):
+        found[CA], found[CR] = derived(total, "review"), derived(0.0, "review")
+        return True
+    return False
+
+
+def reconcile(found: dict, template: bool = False, block=None) -> None:
+    """current assets - creditors = net current assets. Current assets from components first (see
+    from_components). All three present: the combination of candidate readings that balances with
+    the fewest changes wins if it is the only one; changed figures are review, unchanged high. No
+    balancing or a tie: defaults kept, all review. Exactly two present: derive the third (review)."""
+    if from_components(found, block):
+        return
     got = {f: found[f] for f in BALANCE if f in found}
     if len(got) == 3:
-        cands = {f: candidates(got[f], f) for f in BALANCE}
+        cands = {f: candidates(got[f], f, template) for f in BALANCE}
         passing = [combo for combo in itertools.product(*(range(len(cands[f])) for f in BALANCE))
                    if balances(*(cands[f][i] for f, i in zip(BALANCE, combo)))]
         if passing:
@@ -531,31 +571,32 @@ def reconcile(found: dict) -> None:
              NCA: lambda: found[CA]["value"] - found[CR]["value"]}[missing]()
         if missing != NCA and v < -1:
             return  # negative current assets or creditors: the two figures do not fit
-        found[missing] = {"value": max(v, 0.0) if missing != NCA else v, "status": "derived",
-                          "confidence": "review", "raw": "derived: current assets - creditors = net current assets",
-                          "alt": None}
+        found[missing] = derived(max(v, 0.0) if missing != NCA else v, "review")
 
 
-def extract(text: str, year_end: str = "", cut: bool = False) -> dict[str, dict]:
+def extract(text: str, year_end: str = "") -> dict[str, dict]:
     """field -> {value, status, confidence, raw} for the fields found in one document."""
-    ctx: dict = {"found": {}, "pending": 0, "follows": 0, "ca_closed": False,
+    ctx: dict = {"found": {}, "pending": 0, "follows": 0, "ca_closed": False, "ca_block": None,
                  "year": int(year_end[:4]) if year_end[:4].isdigit() else None,
                  "template": layout_of(text) == "online_template"}
     table = None
-    for line in accounts_lines(text, cut):
+    for line in doc_lines(text):
         s = line.strip()
         ctx["pending"] = max(0, ctx["pending"] - 1)
-        ctx["follows"] = max(0, ctx["follows"] - 1)
+        if s:  # blank lines do not use up the employees look-ahead
+            ctx["follows"] = max(0, ctx["follows"] - 1)
         if s.startswith("|"):
             if SEPARATOR.fullmatch(s):
                 continue
             table = table or new_table()
             table_row(s, table, ctx)
         else:
+            if table is not None and isinstance(ctx["ca_block"], list):
+                ctx["ca_block"] = "done"  # the current-assets block ended with its table
             table = None
             if s:
                 text_line(s, ctx)
-    reconcile(ctx["found"])
+    reconcile(ctx["found"], ctx["template"], ctx["ca_block"])
     return ctx["found"]
 
 
@@ -578,15 +619,15 @@ def output_row(found: dict[str, dict]) -> dict[str, str]:
 COLUMNS = KEY + ["layout"] + [c for f in FIELDS for c in (f, f"{f}_status", f"{f}_confidence", f"{f}_raw")]
 
 
-def extract_file(task: tuple[str, str, str, bool]) -> dict[str, str]:
+def extract_file(task: tuple[str, str, str]) -> dict[str, str]:
     """Worker: one study-set row -> one output row (all not_found if the file cannot be read)."""
-    coyno, year_end, path, cut = task
+    coyno, year_end, path = task
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
     return {"coyno": coyno, "year_end_date": year_end, "layout": layout_of(text),
-            **output_row(extract(text, year_end, cut))}
+            **output_row(extract(text, year_end))}
 
 
 def main() -> None:
@@ -596,8 +637,6 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=None, help="random sample of N rows, for quick iterations")
     ap.add_argument("--seed", type=int, default=SEED, help="sample seed for --limit")
     ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
-    ap.add_argument("--cic34-cut", choices=["on", "off"], default="off",
-                    help="on: ignore everything from the CIC34 community interest report onward")
     ap.add_argument("--out", type=Path, default=OUT_DIR / "extraction.csv")
     a = ap.parse_args()
 
@@ -608,11 +647,9 @@ def main() -> None:
     study = study.drop_duplicates(KEY)
     if a.limit:
         study = study.sample(n=min(a.limit, len(study)), random_state=a.seed)
-    cut = a.cic34_cut == "on"
-    tasks = [(c, y, p, cut) for c, y, p in zip(study["coyno"].str.zfill(8), study["year_end_date"], study["file_path"])]
+    tasks = list(zip(study["coyno"].str.zfill(8), study["year_end_date"], study["file_path"]))
     n_missing = sum(not os.path.exists(t[2]) for t in tasks)
-    print(f"{len(tasks):,} company-years ({a.split}), {n_missing:,} files missing, {a.workers} workers, "
-          f"CIC34 cut {a.cic34_cut}", flush=True)
+    print(f"{len(tasks):,} company-years ({a.split}), {n_missing:,} files missing, {a.workers} workers", flush=True)
 
     rows = []
     with ProcessPoolExecutor(max_workers=a.workers) as ex:
