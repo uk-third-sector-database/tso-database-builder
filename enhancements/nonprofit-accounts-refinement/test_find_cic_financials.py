@@ -330,3 +330,9 @@ def test_creditors_less_than_one_year():
     assert CR not in found and NCA not in found
 
 
+
+
+def test_small_turnover_is_review():  # real rows from the validator's spot-check
+    for row in ("|Turnover|Note 2|2014 £|2013 £|", "|Total Income|6 95|4,000 00|"):
+        found = extract(row + "\n")
+        assert 0 < value(found, TURNOVER) < 100 and found[TURNOVER]["confidence"] == "review"

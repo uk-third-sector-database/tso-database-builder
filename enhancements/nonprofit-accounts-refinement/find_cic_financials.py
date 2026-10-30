@@ -682,6 +682,9 @@ def extract(text: str, year_end: str = "") -> dict[str, dict]:
         end_table(table, ctx)
     flush_count_lines(ctx)
     reconcile(ctx["found"], ctx["template"], ctx["ca_block"], ctx["cr_block"])
+    t = ctx["found"].get(TURNOVER)
+    if t and (0 < abs(t["value"]) < 100 or t["value"] < 0):
+        t["confidence"] = "review"  # small or negative turnover: usually a note number, date or pence
     return ctx["found"]
 
 

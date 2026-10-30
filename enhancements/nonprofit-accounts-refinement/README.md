@@ -109,3 +109,19 @@ number.
 `score.py` also writes `score_by_layout.csv` (agreement split by `layout`) when the extraction file
 has a `layout` column. Agreement rows carry `n_high` / `exact_rate_high` (rows where our value is
 `high` confidence) and the versus-product rows repeat their counts as `high_*` for those rows.
+
+## Fills (v1)
+
+Owner decision: our values only fill blanks in the existing product, never replace a product
+value. A fill is a study-set row on the PDF route (`source_dataset == pdf_extraction`) whose product
+value is blank, where our value is present with confidence `high`. All splits are used (the split
+is only an evaluation device). `make_fills.py` stops if the extraction has duplicate company-years
+or lacks any study-set row.
+
+    uv run --with-requirements ../../requirements.txt python make_fills.py
+    uv run --with-requirements ../../test-requirements.txt pytest test_make_fills.py
+
+Writes `output/proposed_fills.csv` (one row per filled cell: `uid`, `coyno`, `year_end_date`,
+`field`, `value`, `status`, `layout`, `raw`, `file_path`, `run_code`) and
+`output/proposed_fills_summary.csv` (per field, on PDF-route rows: rows, product blanks, fills and
+product coverage before and after).
