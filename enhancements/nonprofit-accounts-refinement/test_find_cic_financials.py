@@ -290,3 +290,43 @@ def test_header_quirks_do_not_shift_the_column():
     assert value(found, NCA) == -81959 and value(found, CR) == 234525
 
 
+# ---------- Round 4 regressions (snippets real, dev split, unless marked made up) ----------
+STAFF_LABEL = "The average monthly number of employees, including the directors, during the year was as follows: \n\n"
+
+
+def test_staff_breakdown_takes_total_not_first_category():  # 08041420, 2018
+    rows = ("||2018 No.|2017 No.|\n|---|---|---|\n|Staffworking directlywith service users|699|569|\n"
+            "|Administrative and other staff|40|30|\n")
+    found = extract(STAFF_LABEL + rows + "||739|599|\n")
+    assert value(found, EMPLOYEES) == 739 and found[EMPLOYEES]["confidence"] == "review"
+    found = extract(STAFF_LABEL + rows + "\nPage 23\n")  # made up: no total row, so the categories are summed
+    assert value(found, EMPLOYEES) == 739 and found[EMPLOYEES]["confidence"] == "review"
+    costs = ("Staff costs were as follows: \n\n||2018 £|2017 £|\n|---|---|---|\n"
+             "|Wages and salaries|13,755,447|12,655,045|\n\n")
+    assert value(extract(costs + STAFF_LABEL + rows + "||739|599|\n"), EMPLOYEES) == 739
+
+
+def test_employees_average_row_under_number_heading():  # 06879295, 2020
+    found = extract(STAFF_LABEL + "||2020 No.|2019 No.|\n|---|---|---|\n|Average|232|247|\n")
+    assert value(found, EMPLOYEES) == 232 and found[EMPLOYEES]["confidence"] == "high"
+
+
+def test_employees_flattened_total_line():  # 09023692, 2023
+    doc = ("The average monthly number of persons (including directors) employed by the company during the year "
+           "was: \n\n2023 2022 \\ . Number Number Total 90 91 \n\nPage 13 \n")
+    found = extract(doc)
+    assert value(found, EMPLOYEES) == 90 and found[EMPLOYEES]["confidence"] == "review"
+
+
+def test_creditors_less_than_one_year():
+    assert value(extract("|Creditors less than one year||(379)|\n"), CR) == 379  # made up
+    rows = ("|CURRENTASSETS ||||\n|Debtors||Nil|Nil|\n|Cash||419|419|\n|||419|419|\n"  # 08126667, 2018
+            "|CREDITORS LESS THAN 1 YEAR ||||\n|Trade creditors||Nil|Nil|\n|Other creditors||379|=.379|\n"
+            "|||379|379|\n")
+    found = extract(rows + "|NET CURRENT ASSETS||40|40|\n")  # net current assets row made up
+    assert (value(found, CA), value(found, CR), value(found, NCA)) == (419, 379, 40)
+    assert found[CR]["status"] == "derived" and found[CR]["confidence"] == "review"
+    found = extract(rows + "|TOTAL NETASSETS||£40|£40|\n")  # real: no net current assets row to confirm it
+    assert CR not in found and NCA not in found
+
+

@@ -217,13 +217,15 @@ ROW_LABELS = {  # fullmatch on the squashed table label
     TURNOVER: re.compile(r"(?:total)?(?:turnover|revenue|sales|income)(?:total)?"),
     CA: re.compile(r"(?:total)?currentassets?(?:total)?"),
     CR: re.compile(r"(?:creditors?|amounts?|falling)[a-z]{0,30}?w[il]th[il]n(?:one)?years?[a-z]{0,6}"
+                   r"|creditors?[a-z]{0,20}?lessthan(?:one)?years?[a-z]{0,6}"  # "CREDITORS LESS THAN 1 YEAR"
                    r"|(?:total)?currentliabilities"),
     NCA: re.compile(r"(?:total)?netcurrent(?:assets?|liabilit(?:y|ies))+[a-z]{0,6}"),
 }
 TEXT_LABELS = {  # search in a squashed plain line (flattened statements)
     TURNOVER: re.compile(r"^(?:total)?(?:turnover|revenue|sales|income)"),  # line start only, not prose
     CA: re.compile(r"(?<!net)(?:total)?currentassets"),
-    CR: re.compile(r"creditors?[a-z]{0,25}?w[il]th[il]n(?:one)?years?|(?<!net)(?<!less)currentliabilities"),
+    CR: re.compile(r"creditors?[a-z]{0,25}?w[il]th[il]n(?:one)?years?|creditors?[a-z]{0,20}?lessthan(?:one)?years?"
+                   r"|(?<!net)(?<!less)currentliabilities"),
     NCA: re.compile(r"netcurrent(?:assets|liabilities)(?:assets|liabilities)?"),
 }
 TEXT_MAX_LETTERS = 8  # letters allowed between a label and its number on a plain line
@@ -236,21 +238,30 @@ NO_EMP = re.compile(r"\bno\s+(?:paid\s+)?(?:employees|staff)\b"
                     r"|\b(?:did|does|do)\s+not\s+(?:have|employ)\s+any\s+(?:paid\s+)?(?:employees|staff)\b", re.I)
 COUNT_SHAPED = re.compile(r"\W*(\d{1,5}(?:\.5)?)\s*\(\s*(?:19|20)\d\d\s*[:;\-–]\s*\d{1,5}(?:\.5)?\s*\)\W*")  # "7 (2022: 7) ;"
 LABEL_COUNT = re.compile(r"([A-Za-z][A-Za-z ,.'&/()-]{0,39}?)\s+(\d{1,5}(?:\.5)?)(?:\s+\d{1,5}(?:\.5)?)?\W*")  # "Total 1 1"
-STAFF_COSTS = re.compile(r"wage|salar|nationalinsurance|socialsecurity|pension")
+TAIL_TOTAL = re.compile(r"\b(?:total|number|average)\s+(\d{1,5}(?:\.5)?)(?:\s+\d{1,5}(?:\.5)?)?\W*$", re.I)  # "... Total 90 91"
+TOTAL_WORD = re.compile(r"\s*(?:total|average|number)", re.I)
+STAFF_COSTS = re.compile(r"wage|salar|nationalinsurance|socialsecurity|pension|remuner")
 
 
-def lookahead_count(s: str) -> float | None:
-    """Count on a line after an employees label that had none: "7 (2022: 7)" or a short label and
-    one or two counts ("Employees 2", "Total 1 1"). Never a bare number, "-6-" or "Page 6"."""
+def lookahead_count(s: str) -> tuple[float, bool] | None:
+    """(count, is_total) on a line after an employees label that had none: "7 (2022: 7)", a short
+    label and one or two counts ("Employees 2", "Total 1 1"), or a flattened line ending in
+    "Total 90 91". Total, average and number labels are totals; other labels are categories.
+    Never a bare number, "-6-" or "Page 6"."""
     m = COUNT_SHAPED.fullmatch(s)
-    n = m.group(1) if m else None
-    if n is None:
+    if m:
+        n, total = m.group(1), True
+    else:
         m = LABEL_COUNT.fullmatch(s)
-        if not m or re.search(r"page|note", m.group(1), re.I):
-            return None
-        n = m.group(2)
+        if m and not re.search(r"page|note", m.group(1), re.I):
+            n, total = m.group(2), bool(TOTAL_WORD.match(m.group(1)))
+        else:
+            m = TAIL_TOTAL.search(s)
+            if not m:
+                return None
+            n, total = m.group(1), True
     v = float(n)
-    return v if valid_emp(v) and v <= BREAKDOWN_MAX and not YEAR.fullmatch(n) else None
+    return (v, total) if valid_emp(v) and v <= BREAKDOWN_MAX and not YEAR.fullmatch(n) else None
 
 
 def liabilities_only(label: str) -> bool:
@@ -376,7 +387,63 @@ def current_assets_block(ctx: dict, field: str | None, lab: str, val: tuple | No
             blk.append(val[0])
 
 
+def creditors_block(ctx: dict, field: str | None, lab: str, val: tuple | None) -> None:
+    """Same for a value-less creditors-within-one-year heading row ("CREDITORS LESS THAN 1 YEAR"):
+    the sum of its labelled component rows, up to an unlabelled, total, net or field row."""
+    blk = ctx["cr_block"]
+    if blk is None:
+        if field == CR and val is None and CR not in ctx["found"]:
+            ctx["cr_block"] = []
+    elif isinstance(blk, list):
+        if field or lab == "" or lab.startswith(("total", "net")):
+            ctx["cr_block"] = float(sum(blk)) if blk else "done"
+        elif val is not None:
+            blk.append(abs(val[0]))
+
+
+def is_total_label(lab: str) -> bool:
+    return lab == "" or lab.startswith(("total", "average", "number"))
+
+
+def breakdown_row(table: dict, ctx: dict, lab: str, cells: list[str], start: int, s: str) -> None:
+    """A row of a staff-numbers table under an employees label: a total / average / number /
+    unlabelled row is the count; category rows are summed when the table ends (finish_breakdown).
+    Money-shaped counts (comma-grouped, over 5,000) spoil the table."""
+    ev = row_value(cells, start, table, money=False)
+    if ev is None:
+        return
+    rec = table.setdefault("emp", [])
+    ok = valid_emp(ev[0]) and ev[0] <= BREAKDOWN_MAX and not re.search(r"\d,\d{3}", s)
+    if is_total_label(lab):
+        if ok and not cost_table(table):
+            take(ctx, EMPLOYEES, ev[0], ev[1], s, "high" if lab.startswith("average") else "review")
+        return
+    rec.append((ev[0], s) if ok else None)
+
+
+def finish_breakdown(table: dict, ctx: dict) -> None:
+    """At the end of a table under an employees label: with no total row, the sum of the category
+    counts (review). A staff-costs or remuneration table is skipped and the look-ahead stays open."""
+    rec = table.get("emp")
+    if not rec or cost_table(table):
+        return
+    ctx["pending"] = ctx["follows"] = 0  # the counts table has been read
+    if EMPLOYEES not in ctx["found"] and None not in rec:
+        v = sum(r[0] for r in rec)
+        take(ctx, EMPLOYEES, v, "nil" if v == 0 else "parsed", rec[0][1])
+
+
+def flush_count_lines(ctx: dict) -> None:
+    """End of a run of "Label N" lines under an employees label: their sum (review)."""
+    lines, ctx["emp_lines"] = ctx["emp_lines"], []
+    if lines and EMPLOYEES not in ctx["found"]:
+        v = sum(v for v, _ in lines)
+        take(ctx, EMPLOYEES, v, "nil" if v == 0 else "parsed", lines[0][1])
+
+
 def table_row(s: str, table: dict, ctx: dict) -> None:
+    if ctx["emp_lines"]:
+        flush_count_lines(ctx)
     cells = (s[1:-1] if s.endswith("|") and len(s) > 1 else s[1:]).split("|")
     li = label_index(cells)
     m = TRAILING_O.search(cells[li])
@@ -408,19 +475,17 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
     if val is None and lab and not field:
         table["carry"] = lab
     current_assets_block(ctx, field, lab, val)
+    creditors_block(ctx, field, lab, val)
 
-    if EMPLOYEES not in ctx["found"] and "remuner" not in label:
-        is_emp = bool(EMP_LABEL.search(label))
-        if is_emp or (ctx["pending"] > 0 and (lab == "" or lab.startswith("total"))) or \
-                (ctx["follows"] > 0 and re.search(r"employ|staff|number|persons", lab)):
+    if EMPLOYEES not in ctx["found"]:
+        if EMP_LABEL.search(label) and "remuner" not in label:
             ev = row_value(cells, start, table, money=False)
-            ok = bool(ev) and valid_emp(ev[0])
-            if ok and not is_emp:  # a breakdown total: not money, not a staff-costs table
-                ok = ev[0] <= BREAKDOWN_MAX and not re.search(r"\d,\d{3}", s) and not cost_table(table)
-            if ok:
-                take(ctx, EMPLOYEES, ev[0], ev[1], s, "high" if is_emp else "review")
-            elif is_emp:
+            if ev and valid_emp(ev[0]):
+                take(ctx, EMPLOYEES, ev[0], ev[1], s, "high")
+            else:
                 ctx["pending"], ctx["follows"] = EMP_WINDOW, FOLLOWS_WINDOW
+        elif ctx["pending"] > 0 or ctx["follows"] > 0:
+            breakdown_row(table, ctx, lab, cells, start, s)
     if val is None or field is None or not wanted(ctx, field):
         return
     v, status, alt = val
@@ -445,6 +510,17 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
 def text_line(s: str, ctx: dict) -> None:
     low = s.lower()
     found = ctx["found"]
+    r = lookahead_count(s) if EMPLOYEES not in found and ctx["follows"] > 0 else None
+    if r:
+        v, is_total = r
+        if is_total:
+            ctx["emp_lines"] = []
+            take(ctx, EMPLOYEES, v, "nil" if v == 0 else "parsed", s)
+        else:
+            ctx["emp_lines"].append((v, s))  # a category line: summed when the run ends
+        return
+    if ctx["emp_lines"]:
+        flush_count_lines(ctx)
     if not re.search(r"\d|nil|none", low):
         if EMPLOYEES not in found:
             if NO_EMP.search(s):
@@ -452,11 +528,6 @@ def text_line(s: str, ctx: dict) -> None:
             elif ("employ" in low or "staff" in low or "ploy" in low) and EMP_LABEL.search(squash(s)):
                 ctx["pending"], ctx["follows"] = EMP_WINDOW, FOLLOWS_WINDOW
         return
-    if EMPLOYEES not in found and ctx["follows"] > 0:
-        v = lookahead_count(s)
-        if v is not None:
-            take(ctx, EMPLOYEES, v, "nil" if v == 0 else "parsed", s)
-            return
     idx = [i for i, ch in enumerate(low) if "a" <= ch <= "z"]
     sq = "".join(low[i] for i in idx)
 
@@ -525,30 +596,40 @@ def derived(v: float, conf: str) -> dict:
             "raw": "derived: current assets - creditors = net current assets", "alt": None}
 
 
-def from_components(found: dict, block) -> bool:
-    """Current assets as the sum of its component rows, when no total was found: accepted if
-    sum - creditors = net current assets (all high: two parsed figures confirm it), or, with no
-    creditors row in the block, if sum = net current assets (creditors 0, both derived, review)."""
-    if CA in found or NCA not in found or not isinstance(block, tuple):
+def from_components(found: dict, block, cr_block=None) -> bool:
+    """Current assets and/or creditors as the sum of their component rows, when no total was found,
+    accepted only when net current assets confirms it. Current assets: sum - creditors = net current
+    assets (all high: two parsed figures confirm it); with creditors also from components (both
+    derived, review); or, with no creditors row in the block, sum = net current assets (creditors 0,
+    both derived, review). Creditors alone: current assets - sum = net current assets (review)."""
+    if NCA not in found:
         return False
-    total, ended_at_nca = block
     n = found[NCA]["value"]
-    if CR in found and balances(total, found[CR]["value"], n):
-        found[CA] = derived(total, "high")
-        found[CR]["confidence"] = found[NCA]["confidence"] = "high"
-        return True
-    if CR not in found and ended_at_nca and balances(total, 0, n):
-        found[CA], found[CR] = derived(total, "review"), derived(0.0, "review")
+    cr_sum = cr_block if isinstance(cr_block, float) else None
+    if CA not in found and isinstance(block, tuple):
+        total, ended_at_nca = block
+        if CR in found and balances(total, found[CR]["value"], n):
+            found[CA] = derived(total, "high")
+            found[CR]["confidence"] = found[NCA]["confidence"] = "high"
+            return True
+        if CR not in found and cr_sum is not None and balances(total, cr_sum, n):
+            found[CA], found[CR] = derived(total, "review"), derived(cr_sum, "review")
+            return True
+        if CR not in found and ended_at_nca and balances(total, 0, n):
+            found[CA], found[CR] = derived(total, "review"), derived(0.0, "review")
+            return True
+    if CR not in found and CA in found and cr_sum is not None and balances(found[CA]["value"], cr_sum, n):
+        found[CR] = derived(cr_sum, "review")
         return True
     return False
 
 
-def reconcile(found: dict, template: bool = False, block=None) -> None:
-    """current assets - creditors = net current assets. Current assets from components first (see
+def reconcile(found: dict, template: bool = False, block=None, cr_block=None) -> None:
+    """current assets - creditors = net current assets. Component sums first (see
     from_components). All three present: the combination of candidate readings that balances with
     the fewest changes wins if it is the only one; changed figures are review, unchanged high. No
     balancing or a tie: defaults kept, all review. Exactly two present: derive the third (review)."""
-    if from_components(found, block):
+    if from_components(found, block, cr_block):
         return
     got = {f: found[f] for f in BALANCE if f in found}
     if len(got) == 3:
@@ -577,6 +658,7 @@ def reconcile(found: dict, template: bool = False, block=None) -> None:
 def extract(text: str, year_end: str = "") -> dict[str, dict]:
     """field -> {value, status, confidence, raw} for the fields found in one document."""
     ctx: dict = {"found": {}, "pending": 0, "follows": 0, "ca_closed": False, "ca_block": None,
+                 "cr_block": None, "emp_lines": [],
                  "year": int(year_end[:4]) if year_end[:4].isdigit() else None,
                  "template": layout_of(text) == "online_template"}
     table = None
@@ -591,13 +673,24 @@ def extract(text: str, year_end: str = "") -> dict[str, dict]:
             table = table or new_table()
             table_row(s, table, ctx)
         else:
-            if table is not None and isinstance(ctx["ca_block"], list):
-                ctx["ca_block"] = "done"  # the current-assets block ended with its table
+            if table is not None:
+                end_table(table, ctx)
             table = None
             if s:
                 text_line(s, ctx)
-    reconcile(ctx["found"], ctx["template"], ctx["ca_block"])
+    if table is not None:
+        end_table(table, ctx)
+    flush_count_lines(ctx)
+    reconcile(ctx["found"], ctx["template"], ctx["ca_block"], ctx["cr_block"])
     return ctx["found"]
+
+
+def end_table(table: dict, ctx: dict) -> None:
+    """Blocks still open when their table ends are abandoned; a staff breakdown is summed."""
+    for key in ("ca_block", "cr_block"):
+        if isinstance(ctx[key], list):
+            ctx[key] = "done"
+    finish_breakdown(table, ctx)
 
 
 # ---------- output ----------
@@ -664,6 +757,9 @@ def main() -> None:
     with pd.option_context("display.width", 200, "display.max_columns", None):
         print("\nStatus counts\n" + status.to_string(), flush=True)
         print("\nLayout\n" + out["layout"].value_counts().to_string(), flush=True)
+        conf = pd.concat({f: pd.crosstab(out["layout"], out[f"{f}_confidence"].replace("", "none"))
+                          for f in FIELDS}, names=["field", "layout"]).fillna(0).astype(int)
+        print(f"\nRows by layout x confidence ({a.split})\n" + conf.to_string(), flush=True)
     print(f"\nwritten: {a.out}", flush=True)
 
 
