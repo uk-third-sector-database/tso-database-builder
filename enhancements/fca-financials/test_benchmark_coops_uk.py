@@ -57,16 +57,15 @@ def test_blank_versus_zero():
 
 
 def test_join_excludes_ambiguous_and_counts_near_misses():
-    ours = pd.DataFrame({"society_number": ["1001W", "4026", "8000R"], "doc_id": ["d1", "d2", "d3"],
-                         "catalogue_year_end": ["2023-12-31", "2023-12-31", "2023-03-31"]})
-    catalogue = pd.DataFrame({"charity_number": ["1001W", "4026", "04026", "8000R"]})  # 4026 ambiguous in ours
+    ours = pd.DataFrame({"society_number": ["1001W", "4026", "04026", "8000R"], "doc_id": ["d1", "d2", "d2b", "d3"],
+                         "year_end": ["2023-12-31", "2023-12-31", "2022-12-31", "2023-03-31"]})  # 4026 ambiguous
     orgs = pd.DataFrame({"CUK Organisation ID": ["R1", "R2", "R3"], "Registered Number": ["1001W", "4026", "8000R"],
                          "Registrar": ["FCA", "FCA", "FCA"], "Registered Name": ["A", "B", "C"]})
     econ, _ = dedupe_economy(econ_frame([("R1", "2023-12-31 00:00:00", "1", "2", "3"),
                                          ("R2", "2023-12-31 00:00:00", "1", "2", "3"),
                                          ("R3", "2023-04-01 00:00:00", "1", "2", "3")]))
     econ = econ.rename(columns={f: f"{f}_cuk" for f in COMPARE})
-    matched, c = join(ours, catalogue, orgs, econ)
+    matched, c = join(ours, orgs, econ)
     assert matched["doc_id"].tolist() == ["d1"] and matched["registered_name"].tolist() == ["A"]
-    assert c["ambiguous_keys_in_our_catalogue"] == 1 and c["our_rows_excluded_ambiguous"] == 1
+    assert c["ambiguous_keys_in_ours"] == 1 and c["our_rows_excluded_ambiguous"] == 2
     assert c["rows_society_in_cuk_no_year_end_match"] == 1 and c["of_which_cuk_year_end_within_31_days"] == 1

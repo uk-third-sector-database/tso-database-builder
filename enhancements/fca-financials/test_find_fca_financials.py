@@ -2,8 +2,10 @@
 Snippets are verbatim from cached sample documents (file named in each test) unless marked "made up"."""
 import pandas as pd
 
-from find_fca_financials import (AR41_FIELDS, FIELDS, R3_FIELDS, R3_YEAR_END_Q, classify, extract_doc, field_tokens,
-                                 fields_by_row, normalise_block, parse_value, select_target, year_end_on_form)
+from find_fca_financials import (AR41_FIELDS, DATASET_COLS, FIELDS, R3_FIELDS, R3_YEAR_END_Q, accounts_year_end,
+                                 add_gaps, check_plausible, classify, extract_doc,
+                                 field_tokens, fields_by_row, normalise_block, one_per_year, parse_value,
+                                 resolve_year_end, spine_map, year_end_on_form)
 
 
 def fields_2014(block: str) -> dict[str, str]:
@@ -162,14 +164,6 @@ def test_scanned_block_and_split_value():  # 5420R: the labels before employees 
                "|---|\n|Highestrateof interestpaidonshares(ifany)Pe|\n")
     assert v == {"highest_rate_interest_paid_on_shares": "Pe"}
     assert values("Assets £64, 205) ") == {"assets": "£64, 205)"}  # made up: same value under a label
-
-
-def test_select_target():  # made up: cached rows first, then baseline matches, then a seeded random fill
-    cat = pd.DataFrame({"doc_id": list("abcdef"), "matches_baseline": [False, True, False, True, False, False]})
-    sel = select_target(cat, [False, False, True, True, False, False], 4)
-    assert list(sel["doc_id"][:3]) == ["c", "d", "b"]
-    assert list(sel["selected_as"]) == ["cached", "cached", "baseline", "random"]
-    assert sel["doc_id"].iloc[3] in {"a", "e", "f"}
 
 
 def test_label_repeated_after_values():  # 1284RS
@@ -452,3 +446,157 @@ def test_credit_union_accounts_year_end():  # 101CU (2024) cover page
                       "1. On what date did the financial year in these accounts end? \n\n30/09/2024 \n")
     assert (row["form_type"], row["year_end_on_form"], row["confidence"]) == ("credit_union", "2024-09-30", "")
     assert all(row[f"{f}_status"] == "not_on_form" for f in FIELDS)
+
+
+# ---------- Spine map, year-end, one return per society per year (all made up) ----------
+def test_spine_map():
+    main = {"GB-MPR-100", "GB-MPR-4026"}
+    matches = pd.DataFrame([("GB-CHC-1", "GB-CHC-1", "GB-MPR-4026R"),  # secondary society, orgB side; suffix kept
+                            ("GB-COH-9", "GB-MPR-77", "GB-COH-9"),  # secondary society, orgA side ...
+                            ("GB-COH-8", "GB-MPR-77", "GB-COH-8"),  # ... matched to two main records
+                            ("GB-CHC-2", "GB-CHC-2", "GB-MPR-100")],  # a main society keeps its own uid
+                           columns=["uid", "orgA_uid", "orgB_uid"])
+    smap, conflicts = spine_map(main, matches)
+    assert smap == {"100": "GB-MPR-100", "4026": "GB-MPR-4026", "4026R": "GB-CHC-1", "77": "GB-COH-8"}
+    assert conflicts == 1
+
+
+def test_accounts_year_end():
+    assert accounts_year_end("Report for the **Year ended 30 June 2022** ... year ended 30 June 2022 ... "
+                             "year ended 30 June 2021") == "2022-06-30"  # most frequent wins
+    assert accounts_year_end("FOR THE <u>YEAR ENDED</u> 31st MARCH 2024") == "2024-03-31"
+    assert accounts_year_end("period ending: 30/09/2023 |") == "2023-09-30"
+    assert accounts_year_end("year ended 31 Smarch 2024; year ended 31/02/2024") == ""  # no month, no such date
+    assert accounts_year_end("Annual Return (AR30) form") == ""
+
+
+def test_resolve_year_end():
+    today = "2026-10-30"
+    r = resolve_year_end("2021-03-31", "2021-03-31", "", today)
+    assert (r["year_end"], r["year_end_source"], r["year_end_disagrees"]) == ("2021-03-31", "form", False)
+    assert not r["filename_date_placeholder"] and not r["filename_date_future"]
+    r = resolve_year_end("2020-12-31", "2021-01-01", "", today)  # one day apart (1159R, 7800): form; 1 January stand-in
+    assert (r["year_end"], r["year_end_source"], r["year_end_disagrees"], r["filename_date_placeholder"]) == (
+        "2020-12-31", "form", True, True)
+    r = resolve_year_end("", "2027-03-31", "", today)  # form date not read
+    assert (r["year_end"], r["year_end_source"], r["year_end_disagrees"]) == ("2027-03-31", "filename", False)
+    assert r["filename_date_future"] and not r["filename_date_placeholder"]
+    # 7580: form 2.1 typo (2021); the accounts confirm the filename date
+    acc = accounts_year_end("Income and expenditure account for the year ended 30 June 2022")
+    r = resolve_year_end("2021-06-30", "2022-06-30", acc, today)
+    assert (r["year_end"], r["year_end_source"]) == ("2022-06-30", "filename+accounts")
+    # 4694: the filename date is the filing date; the accounts confirm the form date
+    acc = accounts_year_end("**YEAR ENDED 31 MARCH 2024**")
+    r = resolve_year_end("2024-03-31", "2025-02-28", acc, today)
+    assert (r["year_end"], r["year_end_source"]) == ("2024-03-31", "form+accounts")
+    r = resolve_year_end("2024-03-31", "2025-02-28", "", today)  # no accounts date: filename, unconfirmed
+    assert (r["year_end"], r["year_end_source"]) == ("2025-02-28", "filename_unconfirmed")
+    r = resolve_year_end("2024-03-31", "2025-02-28", "2022-12-31", today)  # accounts match neither
+    assert r["year_end_source"] == "filename_unconfirmed"
+    # no form date (scans): a month-end filename date is kept; any other filename date is a filing date
+    r = resolve_year_end("", "2021-03-31", "2020-03-31", today)  # 7722: accounts date is the comparative year
+    assert (r["year_end"], r["year_end_source"]) == ("2021-03-31", "filename")
+    r = resolve_year_end("", "2024-03-31", "2024-03-30", today)
+    assert (r["year_end"], r["year_end_source"]) == ("2024-03-31", "filename+accounts")
+    r = resolve_year_end("", "2021-08-15", "2021-03-31", today)  # filing date: the accounts date
+    assert (r["year_end"], r["year_end_source"]) == ("2021-03-31", "accounts")
+    r = resolve_year_end("", "2027-03-31", "2026-03-31", today)  # month end but in the future
+    assert (r["year_end"], r["year_end_source"]) == ("2026-03-31", "accounts")
+    r = resolve_year_end("", "2021-08-15", "", today)
+    assert (r["year_end"], r["year_end_source"]) == ("2021-08-15", "filename")
+
+
+def test_add_gaps():
+    d = pd.DataFrame({"society_number": ["1", "2", "1", "1"],
+                      "year_end": ["2021-03-31", "2021-03-31", "2020-03-31", "2021-06-30"]})
+    g = add_gaps(d)
+    assert g["society_number"].tolist() == ["1", "1", "1", "2"]
+    assert g["days_since_previous_return"].fillna(-1).tolist() == [-1, 365, 91, -1]  # -1: blank (first row)
+    assert g["short_gap"].tolist() == [False, False, True, False]
+
+
+def test_check_plausible():
+    rows = [made_up_return("1", f"202{i}-03-31", f"202{i}-03-31", "high", turnover=t)
+            for i, t in enumerate(["100", "110", "90", "120", "50000"])]  # 50000: over 100x the median of the others
+    rows.append(made_up_return("2", "2022-03-31", "2022-03-31", "high"))
+    rows[-1]["number_of_members"] = "20000000"  # over the 10,000,000 ceiling
+    rows += [made_up_return("3", f"202{i}-03-31", f"202{i}-03-31", "review", turnover=t)
+             for i, t in enumerate(["100", "100", "50000"])]  # only two other rows: no relative check
+    d, counts = check_plausible(pd.DataFrame(rows))
+    assert d["implausible_fields"].tolist() == ["", "", "", "", "turnover", "number_of_members", "", "", ""]
+    assert (d.loc[4, "turnover"], d.loc[4, "turnover_status"], d.loc[4, "confidence"]) == ("50000", "review", "review")
+    assert d.loc[5, "number_of_members_status"] == "review" and d.loc[0, "confidence"] == "high"
+    assert counts["flagged_values"]["turnover"] == 1 and counts["flagged_values"]["number_of_members"] == 1
+    assert counts["rows_demoted_from_high"] == 2
+
+
+def made_up_return(number: str, doc_date: str, year_end: str, confidence: str, turnover: str = "100",
+                   missing: int = 0) -> dict:
+    row = {c: "" for c in DATASET_COLS if c != "n_returns_for_year"}
+    row.update(society_number=number, doc_id=f"GB-MPR/{number}/{doc_date}", filename_year_end=doc_date,
+               year_end=year_end, confidence=confidence)
+    for i, f in enumerate(FIELDS):
+        row[f], row[f"{f}_status"] = ("", "missing") if i < missing else ("1", "parsed")
+    row["turnover"] = row["turnover"] and turnover
+    return row
+
+
+def test_one_per_year():
+    kept, dups = one_per_year(pd.DataFrame([
+        made_up_return("1R", "2022-03-31", "2022-03-31", "review"),  # loses: review
+        made_up_return("1R", "2023-01-01", "2022-03-31", "high"),  # kept: high, latest filename date
+        made_up_return("1R", "2022-04-01", "2022-03-31", "high", turnover="200"),  # loses: earlier filename date
+        made_up_return("1", "2022-03-31", "2022-03-31", "review"),  # 1 and 1R are different societies
+        made_up_return("2", "2022-03-31", "2022-03-31", "high"),  # kept: all six filled
+        made_up_return("2", "2022-06-30", "2022-03-31", "high", missing=1),
+    ]))
+    assert list(kept.columns) == DATASET_COLS
+    assert list(zip(kept["doc_id"], kept["n_returns_for_year"])) == [
+        ("GB-MPR/1/2022-03-31", 1), ("GB-MPR/1R/2023-01-01", 3), ("GB-MPR/2/2022-03-31", 2)]
+    assert dups.to_dict("list") == {
+        "society_number": ["1R", "1R", "2"], "year_end": ["2022-03-31"] * 3,
+        "kept_doc_id": ["GB-MPR/1R/2023-01-01", "GB-MPR/1R/2023-01-01", "GB-MPR/2/2022-03-31"],
+        "dropped_doc_id": ["GB-MPR/1R/2022-03-31", "GB-MPR/1R/2022-04-01", "GB-MPR/2/2022-06-30"],
+        "values_differ": [False, True, True], "fields_differing": ["", "turnover", "number_of_members"]}
+
+
+def test_one_per_year_nearby_year_ends():  # year_ends at most 31 days apart are one financial year
+    kept, dups = one_per_year(pd.DataFrame([made_up_return(n, ye, ye, "high") for n, ye in [
+        ("4", "2025-03-30"), ("4", "2025-03-31"),  # 1 day: one year, latest filename date kept
+        ("5", "2023-12-31"), ("5", "2024-01-31"),  # 31 days: one year
+        ("6", "2023-12-31"), ("6", "2024-02-01")]]))  # 32 days: two years
+    assert list(zip(kept["society_number"], kept["year_end"], kept["n_returns_for_year"])) == [
+        ("4", "2025-03-31", 2), ("5", "2024-01-31", 2), ("6", "2023-12-31", 1), ("6", "2024-02-01", 1)]
+    assert list(zip(dups["year_end"], dups["kept_doc_id"], dups["dropped_doc_id"])) == [
+        ("2025-03-31", "GB-MPR/4/2025-03-31", "GB-MPR/4/2025-03-30"),
+        ("2024-01-31", "GB-MPR/5/2024-01-31", "GB-MPR/5/2023-12-31")]
+
+
+# ---------- round 4: AR41 mentions, garbled titles, number grouping, employee ceiling ----------
+def test_ar41_mention_does_not_block_modern():  # 9663R, 7443: account codes and prose (snippets made up)
+    doc = (TITLE + HEAD + "|Number of members|4|\n" + END + "|Trade debtors|AR 412|\n|Bank|AR 41,809|\n"
+           "The society filed an AR41 form, as it was still registered as a club.")
+    assert classify(doc) == "ar30_modern"
+    assert classify("_FCA_ Mutuals AR41 Working Men's Club (F) Release 2 February 2019 \n\n" + HEAD) == "ar41"  # footer
+
+
+def test_garbled_modern_title_heading_only():
+    assert classify("# Annual Return (ARSO) form \n\n" + HEAD) == "ar30_modern"
+    assert classify("## Annual Return (AR30)] form \n\n" + HEAD) == "ar30_modern"
+    assert classify("Annual Return (AR3$) fcrFm \n\n**4.2 Based.on the accounts, please provide**") == "ar30_modern"
+    assert classify(R3_FOOT + HEAD) == "ar30_2014"  # 2014-form marker
+    assert classify(HEAD + "|A. Members at end of year|83|\nAR41") == "ar41"  # AR41 rows, title lost
+
+
+def test_malformed_thousands_grouping():
+    assert parse_value("97,477107,388", "GBP", True) == ("", "review")
+    assert parse_value("222,10865551", "GBP", True) == ("", "review")
+    assert parse_value("5,981,493.01", "GBP", True) == ("5981493.01", "parsed")
+    assert parse_value("£(1,141)", "GBP", True) == ("-1141", "parsed")
+
+
+def test_employee_ceiling():
+    row = made_up_return("9", "2022-03-31", "2022-03-31", "high")
+    row["number_of_employees"] = "101269"  # wrong-box entry; the largest UK co-op employs about 55,000
+    d, _ = check_plausible(pd.DataFrame([row]))
+    assert d.loc[0, "implausible_fields"] == "number_of_employees" and d.loc[0, "confidence"] == "review"

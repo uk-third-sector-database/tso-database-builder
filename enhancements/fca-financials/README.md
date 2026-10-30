@@ -1,51 +1,122 @@
-# FCA society financials from annual returns (AR30, AR41)
+# FCA society financials from modern annual returns (AR30)
 
-Standalone enhancement (not part of the builder). Reads the six figures in **section 4.2** of the
-modern FCA annual return (AR30) for co-operative and community benefit societies (`GB-MPR-`
-uids), four of the same figures from **section 2.1** of the older AR30 (Release 3, July 2014),
-four from the working men's club return (**AR41**), six rows of the credit union annual return
-(**CY**), plus the financial year-end written on the form, from the Braw corpus API's text of each
-return.
-Regex only: no PDFs, no language model. Every return per society is kept (a panel).
+Standalone enhancement (not part of the builder). Builds a dataset of the six figures in
+**section 4.2** of the modern FCA annual return (AR30), plus the financial year-end, for
+co-operative and community benefit societies on the Mutuals Public Register (`GB-MPR-` uids) that
+are on the Spine: **one return per society per financial year**. Reads the local Braw corpus
+markdown (no network). Regex only: no PDFs, no language model.
+
+The classifier and the extractors for the older AR30 (Release 3, July 2014), the working men's
+club return (AR41) and the credit union returns are kept and their documents counted in the run
+summary, but only modern AR30 returns go into the dataset.
 
 ## Run
 
-    python find_fca_financials.py --limit 50              # trial: fetch + extract a reproducible sample
-    python find_fca_financials.py --limit 50 --no-fetch   # re-extract the sample from the cache only
-    python find_fca_financials.py --target 3000           # 3,000 in total: cached, baseline, random
-    python find_fca_financials.py                         # full run (~1 request/1.05s; resumable)
+    python find_fca_financials.py --limit 50     # trial: a reproducible random sample (seed 42) of Spine-society documents
+    python find_fca_financials.py                # full run: every GB-MPR document of a Spine society, all years
+    python find_fca_financials.py --index small_index.csv   # repeat check on a hand-picked set of documents
+
+Steps: (1) read the GB-MPR rows of the corpus index (all years); (2) keep societies on the Spine,
+before any markdown is read; (3) optional `--limit` sample; (4) read and classify each document;
+(5) keep modern AR30 returns; (6) set each return's year-end; (7) keep one return per society per
+year-end. The run summary records the count after each step.
 
 Inputs and defaults:
 
-- `--api-keys` braw-charity-accounts-api/.api-keys.local.json ("prod" key), not needed with `--no-fetch`.
-- `--min-year 2018` first catalogue year. `--work-dir ./work`, `--out-dir ./output`.
-- `--no-fetch` extracts from whatever is cached for the selected rows and skips the rest (needs
-  `work/catalogue_gb_mpr.csv` already cached).
+- `--corpus-dir` the local corpus markdown folder (default `D:\braw-corpus\markdown`). Files are
+  read as UTF-8 text, with unreadable bytes replaced.
+- `--index` the corpus index CSV (default `<corpus-dir>/corpus_index.csv`). Columns `file_path`
+  (relative to the corpus folder), `jurisdiction`, `charity_number` (the society number with its
+  suffix, kept exactly: 4026 and 4026R are different societies) and `year_end_date` (the date in
+  the file name). Only `jurisdiction == GB-MPR` rows are used. A smaller CSV with the same columns
+  can be passed for a repeat check.
+- `--spine-dir` the Spine release folder (default
+  `C:\Users\diarm\Dropbox\cso-spine\code\release-v1.3.2-Oct2026`). Only uid columns are read:
+  - `TSCS_spine.spine.csv` `uid`: a society whose `GB-MPR-{number}` is a main Spine record has
+    that as its Spine uid.
+  - `TSCS_spine.matches.csv` `uid`, `orgA_uid`, `orgB_uid`: any other society is given the main
+    Spine uid (`uid`) of the match rows where it appears as `orgA_uid` or `orgB_uid`. If it is
+    matched to several main records, the first in sort order is taken and the society counted
+    (`societies_with_several_spine_uids`).
+  - `TSCS_spine.supplementary.csv` `uid`: the secondary GB-MPR records, counted only
+    (`supplementary_societies`, and how many have no match row and so drop out).
 - `--baseline-dir` the PDF pipeline's v4 build audit (default
   `D:\fca-annual-reports\archive\v4-baseline-20260727\build-audit-20260727`). The comparison runs
   whenever the folder exists and is skipped otherwise.
-- `--target N` (instead of `--limit`) selects N catalogue rows in total, in this order: every row
-  already cached in `work/docs/`; then rows whose society number and year end match a baseline
-  modern, releasable return (skipped if the baseline folder is absent); then a seeded random fill.
-  The cached rows are not a random set (partly catalogue order), so analyse `selected_as ==
-  "random"` on its own when a random sample is needed.
+- `--out-dir` (default `./output`).
 
-Caches in `work/`: `catalogue_gb_mpr.csv` (delete to refresh), `docs/{number}_{yearend}.md`
-(one per return), `fetch_failures.csv` (retried on the next run).
+Tests: `pytest test_find_fca_financials.py test_benchmark_coops_uk.py`.
 
-Tests: `pytest test_find_fca_financials.py`.
+## Year-end and one return per year
+
+Neither the date written on the form ("2.1 What date did the financial year covered by these
+accounts end?") nor the date in the file name is reliable alone: forms carry typos (7580 says
+2021 for a 2022 return) and some file-name dates are filing dates (4694: 2025-02-28 for a year
+ended 31 March 2024). So each return's `year_end` is chosen as follows (`year_end_source` in
+brackets); "near" means at most 7 days apart:
+
+`accounts_year_end` is the date most often written in the document (the attached accounts) as
+"year ended" / "period ended" / "year ending" followed by a date ("30 June 2022", "30th June 2022",
+"30/06/2022"; any case, markup ignored).
+
+1. no form date read (mostly scanned returns): a file-name date on the last day of a month and
+   not in the future is kept (`filename+accounts` if the accounts date is near it, else
+   `filename`), because the accounts' most frequent date can be the comparative (prior) year
+   (7722). Any other file-name date (e.g. 2021-08-15) is a filing date, so the accounts date is
+   used if found (`accounts`), else the file-name date (`filename`);
+2. form date near the file-name date: the form date (`form`);
+3. otherwise the accounts decide. If the accounts date is near the form date:
+   the form date (`form+accounts`); if near the file-name date: the file-name date
+   (`filename+accounts`); if there is none or it is near neither: the file-name date
+   (`filename_unconfirmed`).
+
+Three flags mark doubtful dates: the form date differs from the
+file-name date (`year_end_disagrees`), the file-name date is 1 January (`filename_date_placeholder`;
+1 January is rarely a real year-end and usually stands in for an unknown date), and the file-name
+date is after the run date (`filename_date_future`).
+
+A society's returns, taken in `year_end` order, belong to the same financial year until one has a
+`year_end` more than 31 days after the previous return's (`SAME_YEAR_DAYS`): a resubmission,
+two returns whose form dates agree, or near-identical dates such as 2025-03-30 and 2025-03-31,
+or 2023-12-31 and 2024-01-31. When a financial year has several returns, one is kept (with its
+own `year_end`), chosen in this order: confidence `high` over
+`review`; then most of the six fields with status `parsed`, `nil` or `not_applicable`; then the
+latest file-name date; then `doc_id`. `n_returns_for_year` says how many there were, and every
+dropped return is listed in `fca_ar30_duplicates_dropped.csv`.
+
+## Checks on the final dataset
+
+Run after one return per year is chosen; nothing is dropped.
+
+- **Gaps.** `days_since_previous_return` is the days between this row's `year_end` and the same
+  society's previous `year_end` in the dataset (blank for its first row). `short_gap` is True
+  when that is under 300 days: a possible wrong year-end, or a genuine short accounting period.
+- **Implausible values.** A `parsed` value becomes status `review` (the value is kept) when it is
+  above a ceiling (members 10,000,000; employees 100,000; turnover £20bn; assets £50bn; share
+  capital £5bn; share interest rate 20%; `CEILINGS` in the script), or when it is above 0 and
+  more than 100 times, or less than 1/100 of, the median of the same society's other rows for that
+  field (parsed and above 0, at least 3 of them). Such fields are listed in `implausible_fields`
+  and the row's `confidence` becomes `review`. Both rules use the values as extracted, before any
+  are flagged.
 
 ## Forms
 
-Each document is classified; `ar30_modern`, `ar30_2014`, `ar41` and `cu_cy_return` are
-extracted, `credit_union` gives the year-end only, the rest are counted. Checked in this order:
+Each document is classified; only `ar30_modern` goes into the dataset. `ar30_2014`, `ar41` and
+`cu_cy_return` are still extracted (and `credit_union` gives the year-end only) but only counted
+in the run summary; the sections on those forms below describe the extractors. Checked in this
+order:
 
 - `ar30_modern`: title "Annual Return (AR30) form" (OCR `AR3O`, `AR30O`, and "(AR30O) for" with
   the "m" lost, accepted) or, when OCR lost the title page, the paper page footer "Mutuals Annual
   Return (AR3) ... Release N"; and "4.2 Based on the accounts" (OCR `4,2`, `4:2`, `Basedon`,
   `@Ccounts`, every word doubled as in 7404 accepted) or, when OCR lost that heading, "Section 4 -
   Financial information" (the block then starts there, 4681R) or "4.3 What Standard" (no block:
-  all fields `missing`, e.g. 4406, 8272R); and no mention of AR41 (`AR41` or `AR 41`).
+  all fields `missing`, e.g. 4406, 8272R). When OCR garbled the title (`(ARSO)`, `(AR30)]`,
+  `(AR3$) fcrFm`), the "4.2 Based on the accounts" heading alone is enough, provided the document
+  has no 2014-form marker (below) and no "Members at end of year" row (AR41 row A, 2014 row D).
+  Either way, no AR41 title "Annual Return (AR41)" or AR41 paper footer. A bare "AR41" elsewhere
+  does not count: it also matches account codes ("AR 412", "AR 41,809") and prose about the AR41
+  (9663R, 7443, 32248R).
 - `ar30_2014`: the older AR30, Release 3, July 2014 ("4.2 Has your society ...", OCR `4,2`
   accepted, or the page footer "AR 30 – registered societies (F) Release 3 July 2014"; the footer
   catches returns whose "4.2" is garbled, e.g. 4161, 7192).
@@ -93,6 +164,8 @@ in these accounts end?"; that date fills `year_end_on_form`. The form asks for n
 accounts are attached), so all six fields are `not_on_form` and `confidence` is blank. Figures in
 the attached accounts are not read.
 
+## Layout
+
 Layout, judged on the text up to the end of the first block (4.2 on the modern form, 2.1 on the
 2014 form):
 
@@ -106,7 +179,7 @@ Layout, judged on the text up to the end of the first block (4.2 on the modern f
   `fca.org.uk` read as `fca.orq.uk`. A paper form with neither tick boxes nor OCR signs is also
   treated as scanned.
 
-On the 91 paper returns cached on 12 Oct 2026 the two signs never overlapped: 14 filled (tick
+On the 91 paper returns in the 12 Oct 2026 sample the two signs never overlapped: 14 filled (tick
 boxes, no OCR signs; e.g. 5106R, 7550, 7670), 73 scanned by bullets/footer and 4 (2025 returns
 from a newer OCR, e.g. 1040RS) by `fca.orq.uk` alone; none fell to the default.
 
@@ -192,44 +265,77 @@ Value rules (mirroring the PDF pipeline): £, commas and bold are removed; `N/A`
 (`not_applicable`); `NIL`/`NONE` -> `0` (`nil`); a lone letter `O`/`oO` -> `0` (`nil`) on the
 online form only, `review` on filled and scanned forms (no filled form in the sample used a letter
 O for zero); anything else not cleanly numeric (spaces inside a number
-such as `64, 205`, unbalanced brackets, more than 2 decimals on money, decimals on a count, a rate
+such as `64, 205`, thousands groups that are not 3 digits such as `97,477107,388`, unbalanced brackets, more than 2 decimals on money, decimals on a count, a rate
 over 100 or written with £, a digit before £ such as `1£179,522` where an AR41 box border was read
 as a 1) -> `review` with the raw text kept; no value -> `missing`. A field the form does not ask
 for -> `not_on_form` (2014 form and AR41; not counted as missing).
 
 ## Outputs (`output/`)
 
-- `fca_ar30_financials.csv`: one row per selected, cached catalogue document. Columns: `uid`,
-  `society_number`, `doc_id`, `selected_as` (`cached` / `baseline` / `random` with `--target`, the
-  step that brought the row in; `random` with `--limit`; `all` on a full run), `matches_baseline`
-  (True if a baseline modern, releasable return has the same society number and year end; a
-  cached row can be True), `catalogue_year_end`, `form_type`, `layout`
-  (`online`/`filled`/`scanned`, blank if not extracted), `year_end_on_form`
-  (ISO date or blank), `year_end_matches_catalogue` (True/False, blank if no date read), then
-  for each field (`number_of_members`, `turnover`, `assets`, `number_of_employees`,
-  `share_capital`, `highest_rate_interest_paid_on_shares`) the value and `{field}_status`, then
-  each `{field}_raw`, then `ar41_totals_check` (`pass`/`fail` on online AR41 returns, blank
-  otherwise), `cu_totals_check` (credit union CY returns, see above), then `confidence`.
+- `fca_ar30_financials.csv`: the dataset. Modern AR30 returns of Spine societies, one row per
+  society per `year_end`, sorted by society number and `year_end`. Columns below.
+- `fca_ar30_duplicates_dropped.csv`: one row per return dropped by the one-per-year rule:
+  `society_number`, `year_end` (of the kept return), `kept_doc_id`, `dropped_doc_id`, `values_differ` (True if any of
+  the six values differ between the kept and dropped return; blank equals blank) and
+  `fields_differing` (those fields, `;`-separated).
 - `baseline_comparison.csv`: one row per (return, field) the PDF pipeline parsed: our value and
   status, the baseline value and whether they agree to 2 decimal places. Matched on society
-  number and year end; baseline restricted to modern, releasable returns.
-- `run_summary.json`: counts by `selected_as`, of `matches_baseline` rows, then by form type;
-  layout, confidence, year-end match and field status for modern AR30 (top level), for the
-  2014 form (under `ar30_2014`), for AR41 (under `ar41`, with `online_totals_check` pass/fail
-  counts) and for the credit union CY return (under `cu_cy_return`, with `totals_check`); plus agree / disagree / ours-missing per field against the baseline (modern returns
-  only).
+  number and our `year_end` against the baseline's document date; baseline restricted to modern,
+  releasable returns.
+- `run_summary.json`: `spine` (societies with a Spine uid, directly or through matches;
+  supplementary societies; societies matched to several Spine uids), `steps` (GB-MPR index
+  documents and societies, after the Spine filter, after `--limit`, files missing, documents
+  read, by form type, modern AR30 rows, after one-per-year, duplicates dropped and how many of
+  those differ in value), `plausibility` (implausible values flagged per field, rows demoted from
+  `high`), then for the dataset: by layout, by confidence, by `year_end_source`, flag counts
+  (including `short_gap`), `n_returns_for_year` counts and field status; plus agree / disagree / ours-missing
+  per field against the baseline.
+
+### Data dictionary: `fca_ar30_financials.csv`
+
+| Column | Meaning |
+|---|---|
+| `uid` | Spine uid of the society: its own `GB-MPR-{number}` if it is a main Spine record, otherwise the main record it is matched to (e.g. a `GB-CHC-` charity) |
+| `mpr_uid` | `GB-MPR-{society_number}`, the society's Mutuals Public Register uid |
+| `society_number` | FCA society number with its register suffix (e.g. `7625R`, `2619RS`), from the corpus index |
+| `doc_id` | `GB-MPR/{society_number}/{filename_year_end}`, identifies the return |
+| `file_path` | the markdown file, relative to the corpus folder |
+| `year_end` | financial year-end of the return (ISO date), chosen from the form, file-name and accounts dates (see Year-end and one return per year). With `society_number`, the row key |
+| `year_end_source` | how `year_end` was chosen: `filename` (no form date, and a month-end file-name date or no accounts date), `accounts` (no form date; file-name date not a month end, or in the future), `form` (form within 7 days of file name), `form+accounts` / `filename+accounts` (the accounts date confirms that one; `filename+accounts` also when there is no form date), `filename_unconfirmed` (they disagree and the accounts confirm neither, or give no date) |
+| `filename_year_end` | the date in the file name (corpus index `year_end_date`) |
+| `year_end_on_form` | the date answered to the form's question 2.1, blank if it could not be read |
+| `accounts_year_end` | the date most often written as "year/period ended/ending <date>" in the document (the attached accounts), blank if none found |
+| `year_end_disagrees` | True if the form date was read and differs from the file-name date |
+| `filename_date_placeholder` | True if the file-name date is 1 January (likely a stand-in date) |
+| `filename_date_future` | True if the file-name date is after the run date |
+| `n_returns_for_year` | number of modern AR30 returns found for this society's financial year (year_ends within 31 days of each other; 1 = no duplicates) |
+| `days_since_previous_return` | days since the same society's previous `year_end` in the dataset; blank for its first row |
+| `short_gap` | True if `days_since_previous_return` is under 300 |
+| `layout` | `online` (web form), `filled` (PDF form typed into) or `scanned` (paper read by text recognition); see Layout |
+| `number_of_members` | members at year-end (count) |
+| `turnover` | turnover for the year (£) |
+| `assets` | total assets (£) |
+| `number_of_employees` | number of employees, if any (count) |
+| `share_capital` | share capital (£) |
+| `highest_rate_interest_paid_on_shares` | highest rate of interest paid on shares, if any (%) |
+| `{field}_status` | for each of the six fields above: `parsed`, `nil` (written as NIL/NONE/zero, value 0), `not_applicable` (N/A, value -9, a missing-data code), `review` (text found but not a clean number, value blank; or a value that failed the plausibility check, value kept) or `missing` (nothing found; value blank) |
+| `{field}_raw` | for each of the six fields: the text read from the form before cleaning |
+| `implausible_fields` | `;`-separated fields whose parsed value failed the plausibility check (status set to `review`, value kept); blank if none |
+| `confidence` | `high` (online or filled, every field `parsed`/`nil`/`not_applicable`, none implausible) or `review` (everything else, including all scanned returns) |
+
+`form_type` is not a column: every row is `ar30_modern`. The AR41 and credit union totals checks
+are not columns either, as they apply only to those forms.
 
 ## Confidence
 
-- **high**: modern AR30, 2014 form or AR41, online or filled, every field `parsed`, `nil`,
-  `not_applicable` or `not_on_form`; for online AR41 also `ar41_totals_check` = `pass`; credit
-  union CY return, online, with `cu_totals_check` = `pass`.
-- **review**: every other extracted return (all scanned returns, and online or filled returns with
-  any field missing or in review).
-- blank: forms not extracted, including the credit union accounts form (year-end only).
+- **high**: online or filled, every field `parsed`, `nil` or `not_applicable`, and no value
+  flagged as implausible.
+- **review**: every other return (all scanned returns, and online or filled returns with any field
+  missing, in review or implausible).
 
-No 2014 return in the 12 Oct 2026 sample shows tick boxes, so all fall to `scanned` and `review`,
-including clean typed ones such as 7115.
+(The extractors for the other forms also set confidence: the 2014 form and AR41 as above, with
+`not_on_form` allowed and online AR41 needing `ar41_totals_check` = `pass`; the credit union CY
+return when online with `cu_totals_check` = `pass`. These rows are not output.)
 
 ## Known limits
 

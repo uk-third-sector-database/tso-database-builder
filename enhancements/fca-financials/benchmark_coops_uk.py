@@ -1,10 +1,10 @@
 """Benchmark our FCA annual return figures (members, turnover, employees) against Co-ops UK open data.
 
 Co-ops UK figures are largely transcribed from the same FCA returns, so agreement checks our
-transcription, not the truth. Our rows are joined to Co-ops UK on (society number, exact year end).
-No network; reads local files only.
+transcription, not the truth. Our rows (one modern AR30 per society per financial year) are joined
+to Co-ops UK on (society number, exact year_end). No network; reads local files only.
 
-Usage: python benchmark_coops_uk.py [--ours ...] [--catalogue ...] [--orgs ...] [--economy ...] [--out-dir ...]
+Usage: python benchmark_coops_uk.py [--ours ...] [--orgs ...] [--economy ...] [--out-dir ...]
 """
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ from find_fca_financials import format_decimal, write_csv_atomic, write_text_ato
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OURS = SCRIPT_DIR / "output" / "fca_ar30_financials.csv"
-CATALOGUE = SCRIPT_DIR / "work" / "catalogue_gb_mpr.csv"
 ORGS = SCRIPT_DIR / "co-ops-uk-data" / "open_data_organisations_2026_10.csv"
 ECONOMY = SCRIPT_DIR / "co-ops-uk-data" / "open_data_economy_2025.csv"
 OUT_DIR = SCRIPT_DIR / "output"
@@ -83,32 +82,31 @@ def dedupe_economy(econ: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
 
 
 # ---------- join ----------
-def join(ours: pd.DataFrame, catalogue: pd.DataFrame, orgs: pd.DataFrame,
-         econ: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Our rows matched to Co-ops UK on (key, exact year end), plus join counts. econ is deduped.
-    Ambiguous keys (one key -> several of our catalogue numbers, or several FCA CUK organisations)
+def join(ours: pd.DataFrame, orgs: pd.DataFrame, econ: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Our rows matched to Co-ops UK on (key, exact year_end), plus join counts. econ is deduped.
+    Ambiguous keys (one key -> several of our society numbers, or several FCA CUK organisations)
     are dropped from both sides."""
     fca = orgs[orgs["Registrar"].str.strip() == "FCA"]
     fca = pd.DataFrame({"key": fca["Registered Number"].map(society_key),
                         "cuk_id": fca["CUK Organisation ID"].str.strip(), "registered_name": fca["Registered Name"]})
-    amb_ours = ambiguous_keys(catalogue["charity_number"].map(society_key), catalogue["charity_number"])
+    amb_ours = ambiguous_keys(ours["society_number"].map(society_key), ours["society_number"])
     amb_cuk = ambiguous_keys(fca["key"], fca["cuk_id"])
     ours = ours.assign(key=ours["society_number"].map(society_key))
     n_rows, n_societies = len(ours), ours["key"].nunique()
     excluded = ours["key"].isin(amb_ours | amb_cuk)
     ours = ours[~excluded].merge(fca[~fca["key"].isin(amb_cuk)], on="key", how="left")
     in_cuk = ours["cuk_id"].notna()
-    matched = ours.merge(econ, left_on=["cuk_id", "catalogue_year_end"], right_on=["cuk_id", "year_end"])
+    matched = ours.merge(econ, on=["cuk_id", "year_end"])
 
     unmatched = ours[in_cuk & ~ours["doc_id"].isin(matched["doc_id"])]
-    near = unmatched.merge(econ[["cuk_id", "year_end"]], on="cuk_id")
-    days = (pd.to_datetime(near["catalogue_year_end"], errors="coerce")
-            - pd.to_datetime(near["year_end"], errors="coerce")).abs().dt.days
+    near = unmatched.merge(econ[["cuk_id", "year_end"]].rename(columns={"year_end": "cuk_year_end"}), on="cuk_id")
+    days = (pd.to_datetime(near["year_end"], errors="coerce")
+            - pd.to_datetime(near["cuk_year_end"], errors="coerce")).abs().dt.days
     cuk_digits = set(fca["key"].map(digits_of)) - {""}
     not_in = ours.loc[~in_cuk, "key"].drop_duplicates()
     counts = {
         "our_rows": n_rows, "our_societies": n_societies, "cuk_fca_organisations": len(fca),
-        "ambiguous_keys_in_our_catalogue": len(amb_ours), "ambiguous_keys_in_cuk": len(amb_cuk),
+        "ambiguous_keys_in_ours": len(amb_ours), "ambiguous_keys_in_cuk": len(amb_cuk),
         "our_rows_excluded_ambiguous": int(excluded.sum()),
         "our_societies_in_cuk": int(ours.loc[in_cuk, "key"].nunique()),
         "our_societies_not_in_cuk": len(not_in),
@@ -148,8 +146,8 @@ def fmt(v: float) -> str:
 
 def compare(matched: pd.DataFrame) -> pd.DataFrame:
     """One row per matched document: both values and the outcome per field."""
-    out = matched[["doc_id", "society_number", "cuk_id", "registered_name", "catalogue_year_end",
-                   "form_type", "layout", "confidence"]].copy()
+    out = matched[["doc_id", "society_number", "cuk_id", "registered_name", "year_end",
+                   "year_end_source", "layout", "confidence"]].copy()
     for f in COMPARE:
         ours_n = pd.to_numeric(matched[f], errors="coerce")
         out[f"ours_{f}"] = matched[f]
@@ -167,7 +165,6 @@ def outcome_counts(rows: pd.DataFrame) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Compare our FCA return figures with Co-ops UK open data.")
     ap.add_argument("--ours", type=Path, default=OURS)
-    ap.add_argument("--catalogue", type=Path, default=CATALOGUE)
     ap.add_argument("--orgs", type=Path, default=ORGS)
     ap.add_argument("--economy", type=Path, default=ECONOMY)
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
@@ -175,16 +172,15 @@ def main() -> None:
     read = lambda p, cols=None: pd.read_csv(p, dtype=str, keep_default_na=False, usecols=cols)  # noqa: E731
 
     ours = read(a.ours)
-    catalogue = read(a.catalogue, ["charity_number"])
     orgs = read(a.orgs, ["CUK Organisation ID", "Registered Number", "Registrar", "Registered Name"])
     econ, econ_stats = dedupe_economy(read(a.economy))
     econ = econ.rename(columns={f: f"{f}_cuk" for f in COMPARE})  # our columns keep their names
 
-    matched, counts = join(ours, catalogue, orgs, econ)
+    matched, counts = join(ours, orgs, econ)
     rows = compare(matched)
     summary = {"join": {**counts, **econ_stats}, "outcomes": outcome_counts(rows),
                **{f"by_{c}": {str(v): outcome_counts(g) for v, g in rows.groupby(c)}
-                  for c in ("form_type", "layout", "confidence")}}
+                  for c in ("year_end_source", "layout", "confidence")}}
     dis = rows[(rows[[f"{f}_outcome" for f in COMPARE]] == "disagree").any(axis=1)]
     sample = dis.sample(n=min(SAMPLE_N, len(dis)), random_state=SAMPLE_SEED).sort_values("doc_id")
 

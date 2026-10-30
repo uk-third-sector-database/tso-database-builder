@@ -1,14 +1,13 @@
-"""Financial figures from FCA mutual society annual returns (AR30, AR41) in the Braw corpus.
+"""Financial figures from FCA mutual society annual returns (modern AR30) in the local Braw corpus.
 
-Standalone enhancement. FETCH stage: builds the GB-MPR catalogue of the Braw corpus API (every
-return per society, i.e. a panel) and caches each return's markdown text under work/docs/.
-EXTRACT stage: regex-only reading of modern AR30 section 4.2 (six figures), the four of those
-figures on the older AR30 (Release 3, July 2014) section 2.1, four on the working men's club return
-(AR41), six rows of the credit union annual return (CY), and the year-end date from the cached
-text (also from the credit union accounts form), plus an optional comparison with the PDF
-pipeline's v4 baseline.
+Standalone enhancement. Reads the GB-MPR rows of the local corpus index, keeps societies on the
+Spine (main records, and secondary records attached to a main record through the matches file),
+reads each return's markdown text and classifies it. Regex-only extraction of modern AR30
+section 4.2 (six figures) and the year-end date. The older AR30 (Release 3, July 2014), AR41 and
+credit union extractors are kept and counted, but the dataset holds modern AR30 returns only, one
+per society per financial year. Optional comparison with the PDF pipeline's v4 baseline.
 
-Usage: python find_fca_financials.py [--limit 50 | --target 3000] [--no-fetch] [--min-year 2018] [--work-dir ...]
+Usage: python find_fca_financials.py [--limit 50] [--corpus-dir ...] [--index ...] [--spine-dir ...] [--out-dir ...]
 """
 from __future__ import annotations
 
@@ -17,49 +16,22 @@ import datetime
 import json
 import os
 import re
-import time
-import urllib.error
-import urllib.request
+import statistics
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import pandas as pd
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-API_KEYS = Path(r"C:\Users\diarm\Braw Data\web-apps - Documents\braw-charity-accounts-api\.api-keys.local.json")
-WORK_DIR = SCRIPT_DIR / "work"
+CORPUS_DIR = Path(r"D:\braw-corpus\markdown")
+SPINE_DIR = Path(r"C:\Users\diarm\Dropbox\cso-spine\code\release-v1.3.2-Oct2026")
 OUT_DIR = SCRIPT_DIR / "output"
 BASELINE_DIR = Path(r"D:\fca-annual-reports\archive\v4-baseline-20260727\build-audit-20260727")
 
-BASE = "https://corpusapi.brawdata.com"
 JURISDICTION = "GB-MPR"
-MIN_YEAR = 2018
-MIN_REQUEST_GAP = 1.05  # seconds; API allows 60 requests a minute per key
-PROGRESS_EVERY = 100
+MPR = "GB-MPR-"  # uid prefix of a Mutuals Public Register society
+PROGRESS_EVERY = 1000
 SAMPLE_SEED = 42
-
-_last_request = 0.0
-
-
-# ---------- API ----------
-def get(path: str, key: str, raw: bool = False):
-    """GET from the corpus API, paced and retried on 429 (copied from the NI enhancement)."""
-    global _last_request
-    req = urllib.request.Request(BASE + path, headers={"X-API-Key": key})
-    while True:
-        wait = MIN_REQUEST_GAP - (time.monotonic() - _last_request)
-        if wait > 0:
-            time.sleep(wait)
-        _last_request = time.monotonic()
-        try:
-            with urllib.request.urlopen(req, timeout=120) as r:
-                data = r.read()
-            break
-        except urllib.error.HTTPError as e:
-            if e.code != 429:
-                raise
-            time.sleep(int(e.headers.get("Retry-After") or 10))
-    return data.decode("utf-8") if raw else json.loads(data)
 
 
 # ---------- atomic writes ----------
@@ -75,46 +47,43 @@ def write_csv_atomic(df: pd.DataFrame, path: Path) -> None:
     os.replace(tmp, path)
 
 
-# ---------- fetch stage ----------
-def load_catalogue(key: str, work_dir: Path, min_year: int) -> pd.DataFrame:
-    """Combined GB-MPR catalogue, min_year to this year, cached to work/catalogue_gb_mpr.csv.
-
-    Every document per society is kept (panel). The cache is reused as-is on later runs, so
-    delete it to rebuild with a different --min-year or to pick up newly added returns.
-    """
-    path = work_dir / "catalogue_gb_mpr.csv"
-    if path.exists():
-        return pd.read_csv(path, dtype=str, keep_default_na=False)
-    rows: list[dict] = []
-    for y in range(min_year, datetime.date.today().year + 1):
-        rows += get(f"/catalogue/year/{y}?jurisdiction={JURISDICTION}", key)["accounts"]
-    cat = pd.DataFrame(rows).astype(str)  # all columns as returned (doc_id, charity_number, year_end_date, ...)
-    cat = cat.drop_duplicates("doc_id").sort_values("doc_id").reset_index(drop=True)
-    write_csv_atomic(cat, path)
-    return cat
+# ---------- inputs: corpus index and Spine ----------
+def load_index(path: Path) -> pd.DataFrame:
+    """GB-MPR rows of the corpus index, all years. charity_number is the society number with its
+    suffix, kept exactly: 4026 and 4026R are different societies."""
+    idx = pd.read_csv(path, dtype=str, keep_default_na=False,
+                      usecols=["file_path", "jurisdiction", "charity_number", "year_end_date"])
+    return idx[idx["jurisdiction"] == JURISDICTION].reset_index(drop=True)
 
 
-def doc_path(work_dir: Path, number: str, year_end_date: str) -> Path:
-    return work_dir / "docs" / f"{number}_{year_end_date}.md"
+def spine_map(main_uids: set[str], matches: pd.DataFrame) -> tuple[dict[str, str], int]:
+    """society number -> Spine uid, and how many societies were matched to several Spine uids.
+
+    A society whose GB-MPR uid is a main Spine record is its own Spine uid. Otherwise its Spine
+    uid is the main record it is matched to (matches `uid` where orgA_uid or orgB_uid is the
+    society); with several distinct main uids the first in sort order is taken and counted."""
+    out = {u: u for u in main_uids if u.startswith(MPR)}
+    pairs = pd.concat([matches[["uid", c]].set_axis(["uid", "mpr_uid"], axis=1) for c in ("orgA_uid", "orgB_uid")])
+    pairs = pairs[pairs["mpr_uid"].str.startswith(MPR) & ~pairs["mpr_uid"].isin(list(out))].drop_duplicates()
+    via = pairs.sort_values(["mpr_uid", "uid"]).groupby("mpr_uid")["uid"]
+    conflicts = int((via.nunique() > 1).sum())
+    out.update(via.first().to_dict())
+    return {u[len(MPR):]: s for u, s in out.items()}, conflicts
 
 
-def fetch_docs(docs: pd.DataFrame, key: str, work_dir: Path) -> tuple[int, int]:
-    """Fetch each document's text to the cache (resumable). Returns (fetched_this_run, failures)."""
-    (work_dir / "docs").mkdir(parents=True, exist_ok=True)
-    failures: list[dict] = []
-    fetched = 0
-    for i, r in enumerate(docs.itertuples(index=False), 1):
-        path = doc_path(work_dir, r.charity_number, r.year_end_date)
-        if not path.exists():
-            try:
-                write_text_atomic(path, get(f"/accounts/{r.doc_id}?format=raw", key, raw=True))
-                fetched += 1
-            except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError) as e:
-                failures.append({"doc_id": r.doc_id, "error": f"{type(e).__name__}: {e}"})
-        if i % PROGRESS_EVERY == 0:
-            print(f"  docs {i:,}/{len(docs):,} (new {fetched:,}, failed {len(failures):,})", flush=True)
-    write_csv_atomic(pd.DataFrame(failures, columns=["doc_id", "error"]), work_dir / "fetch_failures.csv")
-    return fetched, len(failures)
+def load_spine(spine_dir: Path) -> tuple[dict[str, str], dict]:
+    """spine_map over the Spine release files (uid columns only; spine.csv is 160 MB), plus counts.
+    Supplementary GB-MPR records are not read for the map, only counted: they reach a Spine uid
+    through the matches file."""
+    def uids(name: str, cols: list[str]) -> pd.DataFrame:
+        return pd.read_csv(spine_dir / name, dtype=str, keep_default_na=False, usecols=cols)
+    main = {u for u in uids("TSCS_spine.spine.csv", ["uid"])["uid"] if u.startswith(MPR)}
+    supp = {u for u in uids("TSCS_spine.supplementary.csv", ["uid"])["uid"] if u.startswith(MPR)} - main
+    smap, conflicts = spine_map(main, uids("TSCS_spine.matches.csv", ["uid", "orgA_uid", "orgB_uid"]))
+    return smap, {"spine_main_societies": len(main), "societies_via_matches": len(smap) - len(main),
+                  "supplementary_societies": len(supp),
+                  "supplementary_societies_without_match": sum(u[len(MPR):] not in smap for u in supp),
+                  "societies_with_several_spine_uids": conflicts}
 
 
 # ---------- extract stage ----------
@@ -199,14 +168,24 @@ AR41_FOOTER = re.compile(r"Mutuals\W*AR\s?4\d\W*Wor\w*\s*Men", re.I)  # paper fo
 AR41_ONLINE = re.compile(r"Enter\W*0\W*where", re.I)  # web form guidance; paper says "Enter 'NIL'"
 AR41_R1_YEAR_END_Q = re.compile(r"1\.2\s*Year\s*end\s*date\W*(?:Please\s*enter\s*year\s*below)?", re.I)
 PICTURE = re.compile(r"<!--\s*Start of picture text\s*-->.*?<!--\s*End of picture text\s*-->", re.S | re.I)
+# Only an AR41 title or paper footer rules out modern AR30: a bare "AR41" also matches account
+# codes ("AR 412", "AR 41,809" in 9663R, 7443) and prose ("filed an AR41 form, as it was ...").
+AR41_FORM = re.compile(r"Annual\s*Return\s*\(\s*AR\s?41\s*\)|" + AR41_FOOTER.pattern, re.I)
+END_OF_YEAR_ROW = re.compile(r"Members\s*at\s*end\s*of\s*year", re.I)  # AR41 row A, 2014 form row D; not modern
 
 
 def classify(text: str) -> str:
-    """Modern AR30 is checked first: 2619RS (2020) holds a modern return and a 2014 copy."""
-    if ((MODERN_TITLE.search(text) or FOOTER.search(text)) and not AR41.search(text)
-            and (BLOCK_START.search(text) or SECTION4.search(text) or BLOCK_END.search(text))):
+    """Modern AR30 is checked first: 2619RS (2020) holds a modern return and a 2014 copy. Modern
+    needs no AR41 title/footer, and either its title or footer plus a 4.2 / Section 4 / 4.3 heading,
+    or (title garbled by OCR: "(ARSO)", "(AR30)]", "(AR3$) fcrFm") the "4.2 Based on the accounts"
+    heading alone with no 2014-form or AR41 markers."""
+    ar30_2014 = re.search(r"4\W{0,6}2\W*Has\s*your\s*society", text, re.I) or R3_FOOTER.search(text)
+    titled = ((MODERN_TITLE.search(text) or FOOTER.search(text))
+              and (BLOCK_START.search(text) or SECTION4.search(text) or BLOCK_END.search(text)))
+    heading_only = BLOCK_START.search(text) and not ar30_2014 and not END_OF_YEAR_ROW.search(text)
+    if (titled or heading_only) and not AR41_FORM.search(text):
         return "ar30_modern"  # FOOTER: title page lost (122IP); SECTION4 / BLOCK_END: 4.2 heading lost (4681R, 8272R)
-    if re.search(r"4\W{0,6}2\W*Has\s*your\s*society", text, re.I) or R3_FOOTER.search(text):
+    if ar30_2014:
         return "ar30_2014"  # footer: 1159R, 4161, 1821RS, 7192, 7512 have a garbled "4.2 Has"
     if AR41.search(text):
         return "ar41"
@@ -397,6 +376,8 @@ def parse_value(raw: str, unit: str, typed: bool) -> tuple[str, str]:
     inner = bare[1:-1] if bare.startswith("(") and bare.endswith(")") else bare
     if re.fullmatch(r"[1-9]\d{0,2}(?:\.\d{3})+", inner.lstrip("+-")):  # "1.234" = OCR for "1,234"
         return "", "review"
+    if "," in inner and not re.fullmatch(r"[+-]?\d+(?:,\d{3})+(?:\.\d*)?", inner):
+        return "", "review"  # malformed grouping, two numbers run together: "97,477107,388", "222,10865551"
     if unit == "GBP" and "." in inner and len(inner.rsplit(".", 1)[1]) > 2:
         return "", "review"
     if len(re.sub(r"\D", "", inner)) > 15:
@@ -508,29 +489,194 @@ def extract_doc(text: str) -> dict:
     return row
 
 
-def extract_docs(docs: pd.DataFrame, work_dir: Path) -> pd.DataFrame:
-    """One row per selected catalogue document that is cached; uncached documents are skipped."""
-    rows = []
-    for r in docs.itertuples(index=False):
-        path = doc_path(work_dir, r.charity_number, r.year_end_date)
-        if not path.exists():
+NEAR_DAYS = 7  # dates this close count as the same year-end (1159R, 7800: form and filename a day apart)
+MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+ACCOUNTS_YEAR_END = re.compile(r"(?:year|period)\s+(?:ended|ending)\s*:?\s*(?:on\s+)?"
+                               r"(?:(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3,9})\.?,?\s+(\d{4})"  # 30th June 2022
+                               r"|(\d{1,2})[/.](\d{1,2})[/.](\d{4}))\b", re.I)  # 30/06/2022
+
+
+def accounts_year_end(text: str) -> str:
+    """ISO date most often written as "year/period ended|ending <date>" in the document (the
+    attached accounts), or blank. Markup (<u>, </u>, **, _) is removed first."""
+    s = " ".join(re.sub(r"<[^>]*>|[*_|#]", " ", text).split())
+    dates = []
+    for m in ACCOUNTS_YEAR_END.finditer(s):
+        try:
+            if m[1]:
+                dates.append(datetime.date(int(m[3]), MONTHS.index(m[2][:3].lower()) + 1, int(m[1])))
+            else:
+                dates.append(datetime.date(int(m[6]), int(m[5]), int(m[4])))
+        except ValueError:  # not a month name, or not a real date
             continue
-        e = extract_doc(path.read_text(encoding="utf-8"))
-        matches = "" if not e["year_end_on_form"] else str(e["year_end_on_form"] == r.year_end_date)
-        rows.append({"uid": f"GB-MPR-{r.charity_number}", "society_number": r.charity_number,
-                     "doc_id": r.doc_id, "catalogue_year_end": r.year_end_date,
-                     "form_type": e["form_type"], "layout": e["layout"],
-                     "year_end_on_form": e["year_end_on_form"], "year_end_matches_catalogue": matches,
+    return max(dates, key=dates.count).isoformat() if dates else ""  # ties: first written
+
+
+def near(a: str, b: str) -> bool:
+    """True if two ISO dates are both valid and at most NEAR_DAYS apart."""
+    try:
+        return abs((datetime.date.fromisoformat(a) - datetime.date.fromisoformat(b)).days) <= NEAR_DAYS
+    except ValueError:
+        return False
+
+
+def month_end(iso: str) -> bool:
+    """True if an ISO date is the last day of its month."""
+    try:
+        return (datetime.date.fromisoformat(iso) + datetime.timedelta(days=1)).day == 1
+    except ValueError:
+        return False
+
+
+def resolve_year_end(form_date: str, filename_date: str, accounts_date: str, today: str) -> dict:
+    """The return's financial year-end (ISO strings throughout). Neither the form's 2.1 date nor
+    the filename date is reliable alone (7580: form typo; 4694: filename is the filing date):
+    1. no form date (mostly scans): a filename date at a month end and not in the future is
+       trusted ("filename+accounts" if the accounts date is near it, else "filename"; the
+       accounts' most frequent date can be the comparative year, 7722). Any other filename date
+       is a filing date: the accounts date if found ("accounts"), else the filename ("filename");
+    2. form within NEAR_DAYS of filename: the form date ("form");
+    3. else the accounts date decides: near the form date -> form ("form+accounts"),
+       near the filename date -> filename ("filename+accounts"), neither or none ->
+       filename ("filename_unconfirmed").
+    Flags mark doubtful filename dates."""
+    if not form_date:
+        if month_end(filename_date) and filename_date <= today:
+            year_end = filename_date
+            source = "filename+accounts" if near(accounts_date, filename_date) else "filename"
+        elif accounts_date:
+            year_end, source = accounts_date, "accounts"
+        else:
+            year_end, source = filename_date, "filename"
+    elif near(form_date, filename_date):
+        year_end, source = form_date, "form"
+    elif near(accounts_date, form_date):
+        year_end, source = form_date, "form+accounts"
+    elif near(accounts_date, filename_date):
+        year_end, source = filename_date, "filename+accounts"
+    else:
+        year_end, source = filename_date, "filename_unconfirmed"
+    return {"year_end": year_end, "year_end_source": source,
+            "year_end_disagrees": bool(form_date) and form_date != filename_date,
+            "filename_date_placeholder": filename_date[5:] == "01-01",  # 1 January: likely a stand-in date
+            "filename_date_future": filename_date > today}
+
+
+def extract_docs(docs: pd.DataFrame, corpus_dir: Path, today: str) -> tuple[pd.DataFrame, int]:
+    """One row per index document (every form type), and the number of files not found. docs has
+    the index columns plus `uid` (Spine uid)."""
+    rows, missing = [], 0
+    for i, r in enumerate(docs.itertuples(index=False), 1):
+        if i % PROGRESS_EVERY == 0:
+            print(f"  read {i:,}/{len(docs):,} (files missing {missing:,})", flush=True)
+        try:
+            text = (corpus_dir / r.file_path).read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            missing += 1
+            continue
+        e = extract_doc(text)
+        acc = accounts_year_end(text)
+        rows.append({"uid": r.uid, "mpr_uid": MPR + r.charity_number, "society_number": r.charity_number,
+                     "doc_id": f"{JURISDICTION}/{r.charity_number}/{r.year_end_date}", "file_path": r.file_path,
+                     "form_type": e["form_type"], "filename_year_end": r.year_end_date,
+                     "year_end_on_form": e["year_end_on_form"], "accounts_year_end": acc,
+                     **resolve_year_end(e["year_end_on_form"], r.year_end_date, acc, today), "layout": e["layout"],
                      **{k: e[k] for f in FIELDS for k in (f, f"{f}_status")},
-                     **{f"{f}_raw": e[f"{f}_raw"] for f in FIELDS}, "ar41_totals_check": e["ar41_totals_check"],
-                     "cu_totals_check": e["cu_totals_check"], "confidence": e["confidence"]})
-    cols = (["uid", "society_number", "doc_id", "catalogue_year_end", "form_type", "layout",
-             "year_end_on_form", "year_end_matches_catalogue"]
-            + [k for f in FIELDS for k in (f, f"{f}_status")] + [f"{f}_raw" for f in FIELDS]
-            + ["ar41_totals_check", "cu_totals_check", "confidence"])
-    return pd.DataFrame(rows, columns=cols)
+                     **{f"{f}_raw": e[f"{f}_raw"] for f in FIELDS}, "confidence": e["confidence"]})
+    return pd.DataFrame(rows, columns=ROW_COLS), missing
 
 
+# ---------- one return per society per financial year ----------
+KEY = ["society_number", "year_end"]
+FILLED = {"parsed", "nil", "not_applicable"}  # statuses that count as a field filled in
+FLAGS = ["year_end_disagrees", "filename_date_placeholder", "filename_date_future"]
+DATASET_COLS = (["uid", "mpr_uid", "society_number", "doc_id", "file_path", "year_end", "year_end_source",
+                 "filename_year_end", "year_end_on_form", "accounts_year_end", *FLAGS, "n_returns_for_year", "layout"]
+                + [k for f in FIELDS for k in (f, f"{f}_status")] + [f"{f}_raw" for f in FIELDS] + ["confidence"])
+ROW_COLS = [c for c in DATASET_COLS if c != "n_returns_for_year"] + ["form_type"]  # extract_docs output
+SAME_YEAR_DAYS = 31  # returns whose year_ends are at most this far apart cover the same financial year
+
+
+def one_per_year(d: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(dataset, duplicates dropped). A society's returns, in year_end order, form one financial
+    year until a return's year_end is more than SAME_YEAR_DAYS after the previous one's (so
+    2025-03-30 and 2025-03-31, or 2023-12-31 and 2024-01-31, are one year). One return is kept per
+    financial year: confidence high over review, then most fields filled (FILLED), then the latest
+    filename date, then doc_id; it keeps its own year_end. Each dropped return gets a row with the
+    kept doc_id and year_end and whether any of the six values differ."""
+    d = d.sort_values(KEY)
+    gap = pd.to_datetime(d["year_end"], errors="coerce").groupby(d["society_number"]).diff().dt.days
+    fy = (~(gap <= SAME_YEAR_DAYS)).cumsum()  # a society's first row (gap NaN) or a long gap starts a year
+    n_filled = sum((d[f"{f}_status"].isin(FILLED) for f in FIELDS), pd.Series(0, index=d.index))
+    d = (d.assign(_fy=fy, _high=d["confidence"] == "high", _filled=n_filled,
+                  n_returns_for_year=d.groupby(fy)["doc_id"].transform("size"))
+         .sort_values(["_high", "_filled", "filename_year_end", "doc_id"], ascending=[False, False, False, True]))
+    first = ~d.duplicated("_fy")
+    kept = d[first].sort_values(KEY)[DATASET_COLS].reset_index(drop=True)
+    pairs = d[~first][["_fy", "doc_id", *FIELDS]].merge(d[first][["_fy", *KEY, "doc_id", *FIELDS]], on="_fy",
+                                                        suffixes=("_dropped", "_kept"))
+    differ = [[f for f in FIELDS if r[f"{f}_kept"] != r[f"{f}_dropped"]] for r in pairs.to_dict("records")]
+    dups = pd.DataFrame({"society_number": pairs["society_number"], "year_end": pairs["year_end"],
+                         "kept_doc_id": pairs["doc_id_kept"], "dropped_doc_id": pairs["doc_id_dropped"],
+                         "values_differ": [bool(x) for x in differ], "fields_differing": [";".join(x) for x in differ]})
+    return kept, dups.sort_values(KEY + ["dropped_doc_id"]).reset_index(drop=True)
+
+
+# ---------- checks on the final dataset ----------
+SHORT_GAP_DAYS = 300
+_i = DATASET_COLS.index("n_returns_for_year") + 1
+FINAL_COLS = (DATASET_COLS[:_i] + ["days_since_previous_return", "short_gap"] + DATASET_COLS[_i:-1]
+              + ["implausible_fields", "confidence"])  # confidence stays last
+CEILINGS = {"number_of_members": 10_000_000, "number_of_employees": 100_000, "turnover": 20_000_000_000,
+            "assets": 50_000_000_000, "share_capital": 5_000_000_000, "highest_rate_interest_paid_on_shares": 20}
+RELATIVE_FACTOR = 100  # a value over 100x or under 1/100 of the society's median for that field
+MIN_OTHER_ROWS = 3  # the median needs at least this many other rows with the field parsed and > 0
+
+
+def add_gaps(d: pd.DataFrame) -> pd.DataFrame:
+    """days_since_previous_return (blank for a society's first row) and short_gap (< 300 days).
+    d is one row per society per year_end; nothing is dropped."""
+    d = d.sort_values(KEY)
+    gap = pd.to_datetime(d["year_end"], errors="coerce").groupby(d["society_number"]).diff().dt.days
+    return d.assign(days_since_previous_return=gap.astype("Int64"), short_gap=gap < SHORT_GAP_DAYS)
+
+
+def relative_outliers(v: pd.Series, society: pd.Series) -> pd.Series:
+    """True where a value > 0 is over RELATIVE_FACTOR x or under 1/RELATIVE_FACTOR of the median
+    of the same society's other values > 0, when there are at least MIN_OTHER_ROWS of them. v is
+    numeric with NaN for values not parsed."""
+    out = pd.Series(False, index=v.index)
+    pos = v[v > 0]
+    for _, s in pos.groupby(society[pos.index]):
+        if len(s) <= MIN_OTHER_ROWS:
+            continue
+        vals = s.tolist()
+        for k, (idx, x) in enumerate(zip(s.index, vals)):
+            med = statistics.median(vals[:k] + vals[k + 1:])
+            out[idx] = x > RELATIVE_FACTOR * med or x < med / RELATIVE_FACTOR
+    return out
+
+
+def check_plausible(d: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Parsed values over a CEILINGS limit or far from the society's own median (relative_outliers)
+    become status review (value kept); their fields are listed in implausible_fields and the row's
+    confidence becomes review. All flags are worked out on the values as they came in."""
+    flags = {}
+    for f in FIELDS:
+        parsed = d[f"{f}_status"] == "parsed"
+        v = pd.to_numeric(d[f].where(parsed), errors="coerce")
+        flags[f] = parsed & ((v > CEILINGS[f]) | relative_outliers(v, d["society_number"]))
+    d = d.copy()
+    for f, flag in flags.items():
+        d.loc[flag, f"{f}_status"] = "review"
+    d["implausible_fields"] = [";".join(f for f, x in zip(FIELDS, row) if x) for row in zip(*flags.values())]
+    any_flag = d["implausible_fields"] != ""
+    demoted = int((any_flag & (d["confidence"] == "high")).sum())
+    d.loc[any_flag, "confidence"] = "review"
+    return d, {"flagged_values": {f: int(flag.sum()) for f, flag in flags.items()}, "rows_demoted_from_high": demoted}
+
+
+# ---------- baseline comparison ----------
 def baseline_documents(baseline_dir: Path) -> pd.DataFrame:
     """The PDF pipeline's modern, releasable returns, one per (society number, year end)."""
     parse = pd.read_csv(baseline_dir / "parser-v4-parse.csv", dtype=str, keep_default_na=False,
@@ -540,124 +686,81 @@ def baseline_documents(baseline_dir: Path) -> pd.DataFrame:
     return parse.drop_duplicates(["fca_registration_number", "document_date"], keep="first")
 
 
-def baseline_keys(baseline_dir: Path) -> set[tuple[str, str]]:
-    """(society number, year end) of each baseline return; empty if the folder is absent."""
-    if not baseline_dir.exists():
-        return set()
-    b = baseline_documents(baseline_dir)
-    return set(zip(b["fca_registration_number"], b["document_date"]))
-
-
-def select_target(catalogue: pd.DataFrame, cached: list[bool], n: int) -> pd.DataFrame:
-    """First n of: every cached row, then rows matching a baseline return (needs a
-    `matches_baseline` column), then a seeded random fill. Adds `selected_as`."""
-    is_cached = pd.Series(cached, index=catalogue.index)
-    base = catalogue["matches_baseline"]
-    return pd.concat([catalogue[is_cached].assign(selected_as="cached"),
-                      catalogue[~is_cached & base].assign(selected_as="baseline"),
-                      catalogue[~is_cached & ~base].sample(frac=1, random_state=SAMPLE_SEED)
-                      .assign(selected_as="random")]).head(n)
-
-
 def compare_baseline(ours: pd.DataFrame, baseline_dir: Path) -> pd.DataFrame:
     """Long table of our values against the PDF pipeline's parsed values, matched on
-    (society number, year end). Only fields the baseline parsed are compared."""
+    (society number, year_end). Only fields the baseline parsed are compared."""
     parse = baseline_documents(baseline_dir)
     vals = pd.read_csv(baseline_dir / "parser-v4-values.csv", dtype=str, keep_default_na=False,
                        usecols=["fca_document_id", "field_code", "normalized_value", "value_status"])
     vals = vals[(vals["value_status"] == "parsed") & vals["field_code"].isin(list(FIELDS))]
     base = parse.merge(vals, on="fca_document_id")
-    long = ours.melt(id_vars=["society_number", "catalogue_year_end"], value_vars=list(FIELDS),
-                     var_name="field", value_name="ours")
+    long = ours.melt(id_vars=KEY, value_vars=list(FIELDS), var_name="field", value_name="ours")
     long["ours_status"] = ours.melt(value_vars=[f"{f}_status" for f in FIELDS])["value"].to_numpy()
-    out = long.merge(base, left_on=["society_number", "catalogue_year_end", "field"],
-                     right_on=["fca_registration_number", "document_date", "field_code"])
+    out = long.merge(base, left_on=KEY + ["field"], right_on=["fca_registration_number", "document_date", "field_code"])
     ours_n = pd.to_numeric(out["ours"], errors="coerce")
     base_n = pd.to_numeric(out["normalized_value"], errors="coerce")
     out["agree"] = (ours_n.round(2) == base_n.round(2))
-    return out.rename(columns={"catalogue_year_end": "year_end", "normalized_value": "baseline"})[
+    return out.rename(columns={"normalized_value": "baseline"})[
         ["society_number", "year_end", "field", "ours", "ours_status", "baseline", "agree"]]
 
 
-def form_summary(d: pd.DataFrame) -> dict:
+# ---------- summary and main ----------
+def dataset_summary(d: pd.DataFrame) -> dict:
     return {
         "by_layout": d["layout"].value_counts().to_dict(),
         "by_confidence": d["confidence"].value_counts().to_dict(),
-        "year_end_matches_catalogue": d["year_end_matches_catalogue"].replace("", "blank")
-        .value_counts().to_dict(),
+        "by_year_end_source": d["year_end_source"].value_counts().to_dict(),
+        "flags": {c: int(d[c].sum()) for c in FLAGS + ["short_gap"]},
+        "by_n_returns_for_year": {str(k): int(v) for k, v in d["n_returns_for_year"].value_counts().items()},
         "field_status": {f: d[f"{f}_status"].value_counts().to_dict() for f in FIELDS},
     }
 
 
-def run_summary(out: pd.DataFrame) -> dict:
-    """Counts for all documents; layout, confidence, year-end and field status for modern AR30
-    at the top level, for the 2014 form under "ar30_2014" and for AR41 under "ar41" (with the
-    online totals check) and for the credit union CY return under "cu_cy_return"."""
-    ar41 = out[out["form_type"] == "ar41"]
-    cy = out[out["form_type"] == "cu_cy_return"]
-    return {
-        "documents_extracted": len(out),
-        "by_selected_as": out["selected_as"].value_counts().to_dict(),
-        "matches_baseline": int(out["matches_baseline"].sum()),
-        "by_form_type": out["form_type"].value_counts().to_dict(),
-        **form_summary(out[out["form_type"] == "ar30_modern"]),
-        "ar30_2014": form_summary(out[out["form_type"] == "ar30_2014"]),
-        "ar41": {**form_summary(ar41), "online_totals_check": ar41.loc[ar41["layout"] == "online",
-                                                                        "ar41_totals_check"].value_counts().to_dict()},
-        "cu_cy_return": {**form_summary(cy), "totals_check": cy["cu_totals_check"].replace("", "blank")
-                         .value_counts().to_dict()},
-    }
-
-
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Fetch FCA mutual society annual returns and extract AR30/AR41 financial figures.")
-    ap.add_argument("--api-keys", type=Path, default=API_KEYS)
-    ap.add_argument("--work-dir", type=Path, default=WORK_DIR)
+    ap = argparse.ArgumentParser(description="Extract modern AR30 financial figures for Spine societies "
+                                             "from the local corpus, one return per society per financial year.")
+    ap.add_argument("--corpus-dir", type=Path, default=CORPUS_DIR, help="folder holding the markdown and its index")
+    ap.add_argument("--index", type=Path, default=None, help="corpus index CSV (default <corpus-dir>/corpus_index.csv); "
+                                                             "a smaller CSV with the same columns works")
+    ap.add_argument("--spine-dir", type=Path, default=SPINE_DIR, help="Spine release folder (TSCS_spine.*.csv)")
     ap.add_argument("--out-dir", type=Path, default=OUT_DIR)
     ap.add_argument("--baseline-dir", type=Path, default=BASELINE_DIR,
                     help="PDF pipeline v4 build audit; the comparison is skipped if the folder is absent")
-    ap.add_argument("--no-fetch", action="store_true",
-                    help="extract from cached documents only (needs a cached catalogue; uncached rows skipped)")
-    ap.add_argument("--min-year", type=int, default=MIN_YEAR, help="first catalogue year (default 2018)")
-    size = ap.add_mutually_exclusive_group()
-    size.add_argument("--limit", type=int, default=None,
-                      help="process a reproducible random sample of N catalogue rows (spans years)")
-    size.add_argument("--target", type=int, default=None,
-                      help="process N rows in total: all cached rows, then baseline matches, then random")
+    ap.add_argument("--limit", type=int, default=None,
+                    help="process a reproducible random sample of N Spine-society documents (seed 42)")
     a = ap.parse_args()
-    a.work_dir.mkdir(parents=True, exist_ok=True)
-    key = "" if a.no_fetch else json.loads(a.api_keys.read_text())["prod"]  # never printed or logged
+    today = datetime.date.today().isoformat()
 
-    catalogue = load_catalogue(key, a.work_dir, a.min_year)
-    n_catalogue = len(catalogue)
-    keys = baseline_keys(a.baseline_dir)
-    pairs = list(zip(catalogue["charity_number"], catalogue["year_end_date"]))
-    catalogue["matches_baseline"] = [k in keys for k in pairs]
-    if a.target:
-        docs = select_target(catalogue, [doc_path(a.work_dir, *k).exists() for k in pairs], a.target)
-        print(f"selected by: {docs['selected_as'].value_counts().to_dict()}", flush=True)
-    elif a.limit:
-        docs = catalogue.sample(n=min(a.limit, n_catalogue), random_state=SAMPLE_SEED).assign(selected_as="random")
-    else:
-        docs = catalogue.assign(selected_as="all")
-    docs = docs.sort_values("doc_id")
-    print(f"catalogue documents: {n_catalogue:,} ({docs['charity_number'].nunique():,} societies in "
-          f"selection); processing {len(docs):,}", flush=True)
+    index = load_index(a.index or a.corpus_dir / "corpus_index.csv")
+    smap, spine_stats = load_spine(a.spine_dir)
+    docs = index[index["charity_number"].isin(list(smap))]  # Spine filter before any markdown is read
+    steps = {"index_gb_mpr_documents": len(index), "index_gb_mpr_societies": int(index["charity_number"].nunique()),
+             "after_spine_filter_documents": len(docs),
+             "after_spine_filter_societies": int(docs["charity_number"].nunique())}
+    if a.limit:
+        docs = docs.sample(n=min(a.limit, len(docs)), random_state=SAMPLE_SEED)
+        steps["after_limit_documents"] = len(docs)
+    docs = docs.sort_values("file_path").assign(uid=lambda x: x["charity_number"].map(smap))
+    print(json.dumps(steps), flush=True)
 
-    if not a.no_fetch:
-        fetched, n_failed = fetch_docs(docs, key, a.work_dir)
-        print(f"fetched this run: {fetched:,}; failures: {n_failed:,}", flush=True)
+    allrows, n_missing = extract_docs(docs, a.corpus_dir, today)
+    modern = allrows[allrows["form_type"] == "ar30_modern"]
+    data, dups = one_per_year(modern)
+    data, plausibility = check_plausible(add_gaps(data))
+    data = data[FINAL_COLS].reset_index(drop=True)
+    steps.update({"files_missing": n_missing, "documents_read": len(allrows),
+                  "by_form_type": allrows["form_type"].value_counts().to_dict(),
+                  "modern_ar30_rows": len(modern), "after_one_per_year": len(data),
+                  "duplicates_dropped": len(dups),
+                  "duplicates_dropped_with_values_differing": int(dups["values_differ"].sum())})
+    summary = {"run_date": today, "spine": spine_stats, "steps": steps, "plausibility": plausibility,
+               **dataset_summary(data)}
 
-    out = extract_docs(docs, a.work_dir)
-    sel = docs.set_index("doc_id")
-    out.insert(3, "selected_as", out["doc_id"].map(sel["selected_as"]))
-    out.insert(4, "matches_baseline", out["doc_id"].map(sel["matches_baseline"]).astype(bool))
-    print(f"extracted {len(out):,}/{len(docs):,} selected documents (rest not cached)", flush=True)
     a.out_dir.mkdir(parents=True, exist_ok=True)
-    write_csv_atomic(out, a.out_dir / "fca_ar30_financials.csv")
-    summary = {"catalogue_documents": n_catalogue, "selected_documents": len(docs), **run_summary(out)}
+    write_csv_atomic(data, a.out_dir / "fca_ar30_financials.csv")
+    write_csv_atomic(dups, a.out_dir / "fca_ar30_duplicates_dropped.csv")
     if a.baseline_dir.exists():
-        comp = compare_baseline(out, a.baseline_dir)
+        comp = compare_baseline(data, a.baseline_dir)
         write_csv_atomic(comp, a.out_dir / "baseline_comparison.csv")
         missing = comp["ours"] == ""
         summary["baseline_comparison"] = {
@@ -669,7 +772,7 @@ def main() -> None:
     else:
         print(f"baseline folder not found, comparison skipped: {a.baseline_dir}", flush=True)
     write_text_atomic(a.out_dir / "run_summary.json", json.dumps(summary, indent=2))
-    print(json.dumps(summary["by_form_type"]), json.dumps(summary.get("by_confidence", {})), flush=True)
+    print(json.dumps(steps), json.dumps(summary["by_confidence"]), flush=True)
 
 
 if __name__ == "__main__":
