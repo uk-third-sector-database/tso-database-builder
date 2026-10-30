@@ -360,3 +360,57 @@ def test_employee_heading_with_date_cells():  # 06762290, 2018
     assert value(found, EMPLOYEES) == 582 and found[EMPLOYEES]["confidence"] == "high"
     assert cell_value("43]") == (431, "parsed")
     assert cell_value("Year Ended 31 March2018") == (None, "")
+
+
+# ---------- Round 6 regressions (snippets real, dev split, unless marked made up) ----------
+def test_thousands_headers_scale_money_not_employees():
+    doc = ("||Notes|31-Mar-11 \u00a3000|31-Mar-10 | \u00a3000|\n|---|---|---|---|---|\n"  # 05171613, 2011 header
+           "|Turnover|2|23,285|20,100|\n")  # turnover row made up to fit the header
+    found = extract(doc)
+    assert value(found, TURNOVER) == 23285000 and found[TURNOVER]["raw"].endswith("[x1000]")
+    doc = ("||2025 \u00a3000|2024 \u00a3000|\n|---|---|---|\n"  # 08938725, 2025 header
+           "|Creditors: amounts falling due within one year|(2,093)|(1,500)|\n"
+           "|Averagenumberofemployeesduringtheperiod|46|32|\n")  # made up rows
+    found = extract(doc)
+    assert value(found, CR) == 2093000 and value(found, EMPLOYEES) == 46
+
+
+def test_thousands_from_prose_unless_header_says_pounds():  # made up, after 08235117 (2019)
+    prose = "The financial statements are rounded to the nearest \u00a3'000.\n\n"
+    rows = "|---|---|---|---|\n|Net current assets||9,974|8,000|\n"
+    assert value(extract(prose + "||Notes|2019|2018|\n" + rows), NCA) == 9974000
+    assert value(extract(prose + "||Notes|2019 \u00a3|2018 \u00a3|\n" + rows), NCA) == 9974
+    assert value(extract("||2018 \u00a3|2017 \u00a3|\n|---|---|---|\n|Turnover|5,000|4,000|\n"), TURNOVER) == 5000
+
+
+def test_turnover_section_heading():  # SC556434, 2018
+    doc = "|Turnover ||2018 \u00a3 |\n|---|---|---|\n|Sales||14,882|\n|Costofsales |||\n|Purchases||700|\n"
+    found = extract(doc)
+    assert value(found, TURNOVER) == 14882 and found[TURNOVER]["confidence"] == "high"
+    assert cell_value("2018 \u00a3 ") == (None, "") and cell_value("2020 No.") == (None, "")
+
+
+def test_spaced_pound_zero_is_a_value_not_thousands():  # 08309178, 2015 (net current assets row made up)
+    doc = "|Fixed Assets Tangible fixed|\u00a3 000|\u00a3 0 00|\n|Net current assets||5,430|4,000|\n"
+    found = extract(doc)
+    assert value(found, NCA) == 5430 and "[x1000]" not in found[NCA]["raw"]
+    assert cell_value("\u00a3 000") == (0, "nil")
+
+
+def test_note_only_income_row_is_not_a_section_heading():  # 09290630, 2018
+    doc = ("|||2018|2017|\n||Notes|\u00a3|\u00a3|\n|Income|1||0|\n|Direct costs||10,189|19,982|\n"
+           "|Gross Deficit||-10,189|-19,982|\n")
+    assert TURNOVER not in extract(doc)
+
+
+def test_section_total_checked_against_categories():  # 06130470, 2016
+    doc = ("|INCOME:|||||\n|Grants & Donations|85,777||113,294||\n|Concessionary Fare Rebates|24,631||41,511||\n"
+           "|Interest Received|20||19||\n|Other Income|7,869||4,447||\n||1|18,297||159,271|\n|EXPENDITURE:|||||\n")
+    found = extract(doc)
+    assert value(found, TURNOVER) == 118297 and found[TURNOVER]["confidence"] == "review"
+
+
+def test_fund_columns_take_the_total_across_funds():  # 06459516, 2013
+    doc = ("||Income|||||\n|-|Grants & donations|2|1868|29637|31505|\n|4775|Sales & fees||5500|-|5500|\n"
+           "|4776|Total income||7382|29637|37019|\n")
+    assert value(extract(doc), TURNOVER) == 37019

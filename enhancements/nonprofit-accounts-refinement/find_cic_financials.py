@@ -81,6 +81,22 @@ TRAILING_O = re.compile(r"\s([Oo0]+)\s*$")  # "Total currentassets: O"
 LABEL_NUMBER = re.compile(r"\s(\(?[§$]?\d[\d,.]*\)?)\s*$")  # "TURNOVER 12,524": this year merged into the label
 FIVE = re.compile(r"(?<![^\s(])[§$](?=\d)")  # "§4,596", "$1,224": OCR for a leading 5
 BRACKET_ONE = re.compile(r"(?<=\d)\](?!\d)")  # "43]": OCR for 431
+THOUSANDS = re.compile(r"£['’]?000(?![\d,.])|£\s*['’]\s*000(?![\d,.])|£\s*k\b|£\s*thousands?\b", re.I)  # "£000", "£'000", "£k"
+SPACED_000 = re.compile(r"£\s+000(?![\d,.])")  # "£ 000": a heading only beside a year or other headings, else a zero
+# "rounded to the nearest £'000"; not "raised thousands of pounds" (CIC34 narrative)
+DOC_THOUSANDS = re.compile(r"nearest\s*£\s*['’]?\s*000|nearest\s+thousand"
+                           r"|(?:presented|stated|expressed|shown)\s+in\s+(?:£\s*['’]?\s*000|thousands)", re.I)
+YEAR_HEAD = re.compile(r"\s*(?:19[89]\d|20[0-3]\d)\s*(?:£\s*['’]?\s*(?:000|k)?|no\.?)\s*", re.I)  # "2018 £", "2020 No."
+TO_STOP = re.compile(r"cost|expens|expenditure|charge|payment|wage|salar|depreciation|purchase|overhead|feespaid"
+                     r"|feepaid|interestpayable|tax|gross|profit|loss|surplus|deficit")  # rows ending the income rows
+#                                                                    under a "Turnover" heading (squashed label, anywhere)
+
+
+def heading_only(cells: list[str], start: int) -> bool:
+    """Value cells all blank, £, notes, or year / date headings: a section heading row, not a row
+    with a blank, nil or note-only value."""
+    return all(not c.strip() or re.fullmatch(r"[\s£]*", c) or YEAR_HEAD.fullmatch(c) or PERIOD_CELL.search(c)
+               or squash(c) in ("note", "notes") for c in cells[start:])
 PERIOD_CELL = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
                          r"|year\s*ended|period\s*ended|year\s*to\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b", re.I)
 
@@ -105,7 +121,7 @@ def clean_cell(cell: str) -> str:
     """Drop a merged year heading ("2021 £ 2,306") and a note number before the value ("7 (5,590)"),
     read § or $ before a digit as 5, l/I between digits and ] after digits as 1, and join
     space-separated thousands ("71 761")."""
-    s = FIVE.sub("5", cell.strip())
+    s = FIVE.sub("5", THOUSANDS.sub(" ", cell).strip())
     m = MERGED_YEAR.match(s)
     if m:
         s = s[m.end():]
@@ -121,6 +137,8 @@ def clean_cell(cell: str) -> str:
 def cell_value(cell: str, money: bool = True) -> tuple[float | None, str]:
     """(value, status) of a table cell; status parsed, nil, or "" for no value. Stray OCR marks
     around digits are ignored."""
+    if YEAR_HEAD.fullmatch(cell):  # a column heading, never a value
+        return None, ""
     s = clean_cell(cell)
     if not s or PERIOD_CELL.search(s):  # "Year Ended 31 March2018", "31/03/2019": a heading, not a value
         return None, ""
@@ -163,7 +181,7 @@ def header_years(cells: list[str], start: int) -> list[tuple[int, int]] | None:
     """(cell index, year) when every cell holding digits is a year heading, else None."""
     out = []
     for i in range(start, len(cells)):
-        c = cells[i]
+        c = SPACED_000.sub("", THOUSANDS.sub("", cells[i]))  # "2025 £000" is a 2025 heading
         if not re.search(r"\d", c):
             continue
         y = cell_year(c)
@@ -342,6 +360,11 @@ def row_value(cells: list[str], start: int, table: dict, money: bool = True,
     if (not table["prior_first"] and len(nums) >= 3 and nums[0][2] == "nil"
             and (NIL_CELL.fullmatch(cells[nums[0][0]].strip()) or JUNK_O.fullmatch(cells[nums[0][0]]))):
         nums.pop(0)
+    if money and not table["prior_first"] and len(nums) >= 3:  # fund columns: the first k add up to the next
+        for k in range(2, len(nums)):
+            if abs(sum(n[1] for n in nums[:k]) - nums[k][1]) <= 1:
+                nums = nums[k:]  # this year's total across funds; last year's columns follow
+                break
     i, v, st = nums[-1] if table["prior_first"] else nums[0]
     ys = table["years"]
     if not table["prior_first"] and len(ys) == 2 and len(cells) == table["ncells"] and i >= ys[1][0]:
@@ -421,6 +444,33 @@ def is_total_label(lab: str) -> bool:
     return lab == "" or lab.startswith(("total", "average", "number"))
 
 
+def near(a: float, b: float) -> bool:
+    return abs(a - b) <= max(1.0, 0.01 * abs(b))
+
+
+def glued_total(cells: list[str], start: int, v: float) -> float | None:
+    """The total's value with a lone digit in the cell before it glued on ("||1|18,297|" = 118,297)."""
+    for j in range(start + 1, len(cells)):
+        cv, st = cell_value(cells[j])
+        if st and cv == v:
+            return glue(cells[j - 1], cells[j]) if re.fullmatch(r"\s*\d\s*", cells[j - 1]) else None
+    return None
+
+
+def checked_total(v: float, status: str, cats: list[float], cells: list[str], start: int,
+                  scale: int) -> tuple[float, str, str]:
+    """A total row against the two or more category rows above it: within 1% -> high; else, if a
+    split leading digit glued on makes it match -> that (review); else the total as read (review)."""
+    if len(cats) < 2:
+        return v, status, "review"
+    if near(v, sum(cats)):
+        return v, status, "high"
+    g = glued_total(cells, start, v / scale)
+    if g is not None and near(g * scale, sum(cats)):
+        return g * scale, "parsed", "review"
+    return v, status, "review"
+
+
 def breakdown_row(table: dict, ctx: dict, lab: str, cells: list[str], start: int, s: str) -> None:
     """A row of a staff-numbers table under an employees label: a total / average / number /
     unlabelled row is the count (high when labelled average, or when two or more category rows
@@ -434,8 +484,8 @@ def breakdown_row(table: dict, ctx: dict, lab: str, cells: list[str], start: int
     if is_total_label(lab):
         if ok and not cost_table(table):
             cats = [r[0] for r in rec if r]
-            agree = len(cats) >= 2 and None not in rec and abs(sum(cats) - ev[0]) <= max(1.0, 0.01 * ev[0])
-            take(ctx, EMPLOYEES, ev[0], ev[1], s, "high" if lab.startswith("average") or agree else "review")
+            v, st, conf = checked_total(ev[0], ev[1], cats if None not in rec else [], cells, start, 1)
+            take(ctx, EMPLOYEES, v, st, s, "high" if lab.startswith("average") else conf)
         return
     rec.append((ev[0], s) if ok else None)
 
@@ -458,6 +508,25 @@ def flush_count_lines(ctx: dict) -> None:
     if lines and EMPLOYEES not in ctx["found"]:
         v = sum(v for v, _ in lines)
         take(ctx, EMPLOYEES, v, "nil" if v == 0 else "parsed", lines[0][1])
+
+
+def thousands_row(cells: list[str], start: int, lab: str) -> bool:
+    """A heading row saying the money columns are in £'000: "£000", "£'000", "£k", "£ thousands"
+    anywhere; the spaced "£ 000" only in a cell with a year, or when every other value cell is a £ /
+    year / notes heading (an unlabelled row of "£ 000" cells too). "|Fixed assets|£ 000|£ 0 00|" is
+    a zero value, not a heading."""
+    vals = cells[start:]
+    if any(THOUSANDS.search(c) for c in vals):
+        return True
+    spaced = [c for c in vals if SPACED_000.search(c)]
+    if not spaced:
+        return False
+    if any(YEAR.search(c) for c in spaced):
+        return True
+    others = [c for c in vals if c.strip() and not SPACED_000.search(c)]
+    if not others:
+        return lab == ""
+    return all(re.fullmatch(r"\s*(?:£|(?:19[89]\d|20[0-3]\d)\s*£?|notes?)\s*", c, re.I) for c in others)
 
 
 def table_row(s: str, table: dict, ctx: dict) -> None:
@@ -484,6 +553,11 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
             table["notes"], table["notes_ncells"] = i, len(cells)
 
     years = header_years(cells, start)
+    if not field_label(lab):  # the unit of this table's money columns, from its heading rows
+        if thousands_row(cells, start, lab):
+            table["thousands"] = True
+        elif "£" in s and (years or not re.search(r"\d", s)):
+            table["pounds"] = True
     if years and (len({y for _, y in years}) > 1 or not field_label(lab)):
         set_years(table, years, len(cells), ctx["year"])
         if table.get("emp"):  # a heading row ends an employees section
@@ -498,7 +572,12 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
         set_years(table, merged, len(cells), ctx["year"])
     field = field_label(lab)
     val = row_value(cells, start, table, glue_row=ctx["template"] and field in (CA, NCA))
-    table["rows"].append((lab, val, s))
+    raw = s
+    if table.get("thousands") or (ctx["doc_thousands"] and not table.get("pounds")):  # accounts in £'000
+        raw = s + " [x1000]"
+        if val is not None:
+            val = (val[0] * 1000, val[1], val[2] * 1000 if val[2] is not None else None)
+    table["rows"].append((lab, val, raw))
     if val is None and lab and not field:
         table["carry"] = lab
     current_assets_block(ctx, field, lab, val)
@@ -513,6 +592,24 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
                 start_emp_section(table, ctx)
         elif ctx["pending"] > 0 or ctx["follows"] > 0:
             breakdown_row(table, ctx, lab, cells, start, s)
+
+    sec = table.get("to_section")  # income rows under a value-less "Turnover" heading
+    if sec is not None:
+        if TURNOVER in ctx["found"]:
+            table["to_section"] = None
+        elif TO_STOP.search(lab) or field in BALANCE:
+            finish_turnover(table, ctx)
+        elif val is not None:
+            if lab == "" or lab.startswith("total"):
+                v, st, conf = checked_total(val[0], val[1], [r[0] for r in sec], cells, start,
+                                            1000 if raw.endswith("[x1000]") else 1)
+                take(ctx, TURNOVER, v, st, raw, conf if len(sec) >= 2 else "high")
+                table["to_section"] = None
+            else:
+                sec.append((val[0], val[1], raw))
+            return
+    elif field == TURNOVER and val is None and wanted(ctx, TURNOVER) and heading_only(cells, start):
+        table["to_section"] = []  # not "|Income|1||0|": a note number and a blank this-year cell
     if val is None or field is None or not wanted(ctx, field):
         return
     v, status, alt = val
@@ -524,13 +621,26 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
         if CA not in ctx["found"]:
             sub = subtotal(table["rows"])
             if sub:
-                (cv, cst, calt), raw = sub
-                take(ctx, CA, cv, cst, raw, alt=calt)
+                (cv, cst, calt), sub_raw = sub
+                take(ctx, CA, cv, cst, sub_raw, alt=calt)
         ctx["ca_closed"] = True
         v, alt = abs(v), abs(alt) if alt is not None else None
     if field == NCA and liabilities_only(lab) and v > 0:
         v, alt = -v, -alt if alt is not None else None
-    take(ctx, field, v, status, s, "high" if field == TURNOVER else "review", alt)
+    take(ctx, field, v, status, raw, "high" if field == TURNOVER else "review", alt)
+
+
+def finish_turnover(table: dict, ctx: dict) -> None:
+    """End of the income rows under a "Turnover" heading with no total row: one row is the
+    turnover (high); several are summed (review)."""
+    sec, table["to_section"] = table.get("to_section"), None
+    if not sec or TURNOVER in ctx["found"]:
+        return
+    if len(sec) == 1:
+        take(ctx, TURNOVER, sec[0][0], sec[0][1], sec[0][2], "high")
+    else:
+        v = sum(r[0] for r in sec)
+        take(ctx, TURNOVER, v, "nil" if v == 0 else "parsed", sec[0][2])
 
 
 # ---------- plain lines ----------
@@ -685,7 +795,7 @@ def reconcile(found: dict, template: bool = False, block=None, cr_block=None) ->
 def extract(text: str, year_end: str = "") -> dict[str, dict]:
     """field -> {value, status, confidence, raw} for the fields found in one document."""
     ctx: dict = {"found": {}, "pending": 0, "follows": 0, "ca_closed": False, "ca_block": None,
-                 "cr_block": None, "emp_lines": [],
+                 "cr_block": None, "emp_lines": [], "doc_thousands": bool(DOC_THOUSANDS.search(text)),
                  "year": int(year_end[:4]) if year_end[:4].isdigit() else None,
                  "template": layout_of(text) == "online_template"}
     table = None
@@ -716,11 +826,13 @@ def extract(text: str, year_end: str = "") -> dict[str, dict]:
 
 
 def end_table(table: dict, ctx: dict) -> None:
-    """Blocks still open when their table ends are abandoned; a staff breakdown is summed."""
+    """Blocks still open when their table ends are abandoned; a staff breakdown and the income rows
+    under a "Turnover" heading are summed."""
     for key in ("ca_block", "cr_block"):
         if isinstance(ctx[key], list):
             ctx[key] = "done"
     finish_breakdown(table, ctx)
+    finish_turnover(table, ctx)
 
 
 # ---------- output ----------
