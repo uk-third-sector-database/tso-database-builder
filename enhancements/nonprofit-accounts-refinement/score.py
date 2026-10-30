@@ -84,7 +84,7 @@ def load_extraction(path: Path) -> pd.DataFrame:
         raise SystemExit(f"extraction file lacks {missing}")
     if ext.duplicated(KEY).any():
         raise SystemExit(f"extraction file has {int(ext.duplicated(KEY).sum())} repeated coyno + year_end_date rows")
-    keep = [c for c in ext if c in KEY or any(c == f or c.startswith(f + "_") for f in FIELDS)]
+    keep = [c for c in ext if c in KEY or c == "layout" or any(c == f or c.startswith(f + "_") for f in FIELDS)]
     ext = ext[keep]
     for f in FIELDS:
         if f not in ext:
@@ -154,6 +154,13 @@ def main() -> None:
     with pd.option_context("display.width", 200, "display.max_columns", None):
         print("\nAgreement with truth values\n" + acc.to_string(index=False))
         print("\nVersus current product (PDF-route rows; truth = correction, else XBRL)\n" + vs.to_string(index=False))
+    if "layout" in d:  # agreement split by document layout, when the extraction file has one
+        by = pd.concat([score(g)[0].assign(layout=lay or "not_extracted") for lay, g in d.groupby("layout")],
+                       ignore_index=True)
+        write_csv_atomic(by.assign(split=a.split), a.out_dir / ("score_by_layout.csv" if a.split == "dev"
+                                                                else "score_by_layout_test.csv"))
+        with pd.option_context("display.width", 200, "display.max_columns", None):
+            print("\nAgreement with truth values by layout\n" + by.to_string(index=False))
     if a.split == "dev":
         (a.out_dir / "errors").mkdir(exist_ok=True)
         for f in FIELDS:

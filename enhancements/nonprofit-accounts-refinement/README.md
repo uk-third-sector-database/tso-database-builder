@@ -17,7 +17,7 @@ Dependencies are the builder's own (`../../requirements.txt`, pandas), run throu
     uv run --with-requirements ../../test-requirements.txt pytest test_score.py
 
 Extractor (writes `output/extraction.csv`; `--split dev|test|all`, default all; `--limit N --seed S`
-for a random sample; `--workers N`, default CPUs - 1), then score it:
+for a random sample; `--workers N`, default CPUs - 1; `--cic34-cut on|off`, default off), then score it:
 
     uv run --with-requirements ../../requirements.txt python find_cic_financials.py --split dev --limit 2000
     uv run --with-requirements ../../requirements.txt python find_cic_financials.py
@@ -75,14 +75,31 @@ company sit on one side. Build and tune the extractor on dev only. Score test on
 
 ## Extractor rules (`find_cic_financials.py`)
 
-Pure Python rules, no language model. Per document: the text from the CIC34 community interest
-report onward is dropped (a heading, a line that is only the report title, or the Regulator's
-"PART 1 - GENERAL DESCRIPTION", counted only after the first balance-sheet line). Table rows and
-plain lines are matched by their label squashed to lowercase letters; the first labelled row with
-a value wins. This year's figure is the first number after the label and notes column (the last
-when the year heading runs prior year first). Brackets, even split across cells, mean negative;
-`-`, `nil` and 0 are status `nil`. Creditors are given as a positive amount; net current
-liabilities are negative. An unlabelled row just above the creditors row is read as total current
-assets. Current assets - creditors = net current assets decides confidence: a match is `high`, a
-single missing figure is `derived`, a mismatch leaves all three `review`. Turnover and employees
-are `high` when found by an explicit label.
+Pure Python rules, no language model. Table rows and plain lines are matched by their label
+squashed to lowercase letters; every field takes the first qualifying match in document order.
+This year's figure is the first number after the label and notes column (the last when the year
+heading runs prior year first: the year-end year is the last heading year). Brackets, even split
+across cells, mean negative; `-`, `nil`, 0 and a letter `O` are status `nil`; `l` between digits is
+1; "71 761" is 71,761; a note number sharing the value's cell ("7 (5,590)") or standing alone just
+after the label before a money-shaped number is skipped. Creditors are given as a positive amount;
+net current liabilities are negative. An unlabelled row just above the creditors row is read as
+total current assets.
+
+`layout` in the output is `online_template` for the Companies House online-filing template
+(colon-ended labels such as `Total currentassets:`), else `other`. On that template's current
+assets and net current assets rows, which carry no note numbers, a lone digit before the value is
+its split leading digit (`|2|0,140|` = 20,140).
+
+Current assets - creditors = net current assets decides confidence. Each of the three has up to
+three other readings (the other split-digit reading, leading digit read as 1, and for net current
+assets the opposite sign); the combination that balances with the fewest changes is used if it is
+the only one: changed figures `review`, the rest `high`. No balance or a tie keeps the first
+readings, all `review`. A single missing figure is `derived` (`review`). Turnover and employees are
+`high` when found by an explicit label.
+
+`--cic34-cut on` (default `off`) ignores everything from the CIC34 community interest report
+onward: a heading, a line that is only the report title, or the Regulator's "PART 1 - GENERAL
+DESCRIPTION", counted only after the first figures row (so a contents entry does not cut).
+
+`score.py` also writes `score_by_layout.csv` (agreement split by `layout`) when the extraction file
+has a `layout` column.
