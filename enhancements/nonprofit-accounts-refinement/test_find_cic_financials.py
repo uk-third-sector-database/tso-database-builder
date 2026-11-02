@@ -1,7 +1,7 @@
 """Checks for find_cic_financials (no data files). Snippets marked "real" are verbatim from dev-split
 documents; the rest are made up."""
-from find_cic_financials import (CA, CR, EMPLOYEES, NCA, TURNOVER, cell_value, extract, heading_only, layout_of,
-                                 to_number)
+from find_cic_financials import (CA, CR, EMPLOYEES, NCA, TURNOVER, cell_value, extract, field_label, heading_only,
+                                 layout_of, to_number)
 
 
 def value(found: dict, f: str):
@@ -644,3 +644,142 @@ def test_balance_row_skipped_inside_income_section():  # 1
            "|Persona! Investment||500 00|\n|Total Income||22,875 00|\n|Expense|||\n")
     found = extract(doc, "2009-06-30")
     assert value(found, TURNOVER) == 22875 and found[TURNOVER]["confidence"] in ("review", "high")
+
+
+# ---------- Round 8: income statements with no Turnover row (snippets real, dev split, unless marked made up) ----------
+def high(found: dict, v: float) -> bool:
+    return value(found, TURNOVER) == v and found[TURNOVER]["confidence"] == "high"
+
+
+def test_plain_income_heading_opens_next_table():  # 1
+    doc = "#### INCOME\n|DONATIONS|1621.47|\n|INTEREST|1.19|\n|TOTAL|1622.66|\n#### EXPENDITURE\n|RENT|4305.00|\n"
+    assert high(extract(doc), 1622.66)  # the total agrees with the sum of the two rows
+
+
+def test_statement_heading_row_opens_income_rows():  # 2; the guard table made up
+    assert high(extract("|Income Statement|2023|2022|\n|Grants and Funds|32440|18369|\n|Expenditure|31623|18015|\n"),
+                32440)  # the sole income row
+    doc = ("|Profit and loss account|2022|2021|\n|Turnover|58,941|46,877|\n|Other operating income|1,200|900|\n"
+           "|Cost of sales|(10,000)|(8,000)|\n")
+    assert high(extract(doc), 58941)  # a Turnover row is the turnover, not one row of a sum (60,141)
+
+
+def test_income_heading_glued_to_first_income_row():  # 3
+    assert high(extract("|INCOME Donations||10,000||10,000|\n|EXPENSES|||||\n"), 10000)
+    found = extract("|Income Fees|690||2,115|\n|Grant|5,000||5,000|\n|CostofSales||||\n")
+    assert value(found, TURNOVER) == 5690 and found[TURNOVER]["confidence"] == "review"  # two rows, no total
+
+
+def test_income_merged_with_expenditure_label():  # 4
+    assert high(extract("|income Expenditure|104,031 (113,920)|86,382 (80,082)|\n"
+                        "|Gross (deficit)/surplus ||(9,889)|6,300|\n"), 104031)
+
+
+def test_total_income_later_on_plain_line():  # 5
+    assert high(extract("Miscellaneous Income 130.00 Total income 130 00 Expense Staffing Reception support "
+                        "2,938.72 Total Staffing 2,938.72\n"), 130.00)
+    assert high(extract("Profit & Loss otal income £2,201 79) otal expenditure £4,474 89 Depreciation £967 24\n"),
+                2201.79)  # "otal": T lost
+
+
+def test_turnover_in_directors_report_sentence():  # 6; the policy and threshold lines made up
+    assert high(extract("Sales turnover in the year under review was £13,707 being the total income for GST UK's "
+                        "2nd year of trading.\n"), 13707)
+    for doc in ("The company's turnover is recognised at the fair value of £10,000 receivable.\n",
+                "The company's turnover is below the VAT registration threshold of £85,000.\n"):
+        assert TURNOVER not in extract(doc), doc
+
+
+def test_turnover_row_labels():  # 7
+    for lab in ("salesrevenue", "salesturnover", "totalturnover", "incomereceivable", "incomereceived",
+                "totalincomereceived", "grossincome", "totalincomingresources", "revenueincome", "tradingincome"):
+        assert field_label(lab) == TURNOVER, lab
+    for lab in ("incomestatement", "incomeandexpenditureaccount", "incomefunds", "deferredincome", "accruedincome",
+                "otheroperatingincome", "otherincome", "investmentincome", "interestincome"):
+        assert field_label(lab) is None, lab
+
+
+def test_sole_income_row_before_a_cost_row():  # 8; the balance-sheet table made up
+    assert high(extract("||2023|2022|\n|Grants|79,306|108,310|\n|Projects expenditure|(40,579)|(52,000)|\n"), 79306)
+    assert high(extract("|Donations and Grants received £|147,309|187,273|\n|Cost ofsales|(108,634)|(120,000)|\n"),
+                147309)
+    assert TURNOVER not in extract("||2023|2022|\n|Debtors|5,000|4,000|\n|Cash at bank|2,000|1,000|\n"
+                                   "|Creditors due within one year|(3,000)|(2,000)|\n")
+    assert TURNOVER not in extract("|Grants|5,000|\n")  # no stop row after it
+
+
+# ---------- Round 9: fixes from validating Round 8 (snippets real, dev split, unless marked made up) ----------
+def test_pence_cell_is_one_number_not_two_merged_labels():  # 1
+    for row in ("|Sales, General and Administrative Expenses|£1,438 94|",
+                "|Income received in advance| 4,194 00|||72796|||"):
+        assert TURNOVER not in extract(row + "\n"), row
+    for lab in ("salesgeneralandadministrativeexpenses", "incomereceivedinadvance"):
+        assert field_label(lab) is None, lab
+    for row in ("|Income received in advance|4,194 (1,000)|", "|Sales, General and Administrative Expenses|1,438 2,000|"):
+        assert TURNOVER not in extract(row + "\n"), row  # made up: two numbers, but one creditor / expense label
+
+
+def test_notes_heading_row_inside_income_rows():  # 2; the Grants and Expenditure rows made up
+    assert TURNOVER not in extract("Income\n|Notes|313 16 £|31315 £|\n")
+    assert high(extract("Income\n|Notes|313 16 £|31315 £|\n|Grants|5,000|\n|Expenditure|4,000|\n"), 5000)
+
+
+def test_thousands_heading_cell_is_not_a_value():  # 3; the rows after the heading made up
+    assert cell_value("199 £000") == (None, "") and cell_value("8 £000") == (None, "")
+    assert TURNOVER not in extract("Income\n||Note|199 £000|8 £000|1997 £000|£000|\n")
+    found = extract("Income\n||Note|199 £000|8 £000|1997 £000|£000|\n|Grants|5|\n|Expenditure|4|\n")
+    assert high(found, 5000) and found[TURNOVER]["raw"].endswith("[x1000]")  # still a thousands heading
+
+
+def test_nil_row_before_any_income_row_is_not_the_total():  # 4
+    assert TURNOVER not in extract("|Income|||\n||=||\n")
+
+
+def test_directors_report_sentence_guards():  # 5; the continuation after "for the year" and the second £216k line made up
+    assert TURNOVER not in extract("Turnover also includes grant income of £30,480 The Company has received grants in "
+                                   "the year totalling £47,540\n")
+    assert TURNOVER not in extract("£2,250 of this amount was included in the tumover for the year and the balance of "
+                                   "£750 is deferred\n")
+    assert value(extract("Turnover reached £216k\n"), TURNOVER) == 216000
+    assert high(extract("The company's turnover reached £216k in the year\n"), 216000)
+    assert high(extract("The turnover for the year was £21,848\n"), 21848)
+    # Round 9c: audit-exemption conditions; the bullet real, the rest made up
+    assert value(extract("- Having a turnover of £632,000 or less\n"), TURNOVER) != 632000
+    assert value(extract("The company qualifies as a small company as its turnover of £1,200,000 does not exceed the "
+                         "threshold\n"), TURNOVER) != 1200000
+    assert TURNOVER not in extract("The company had a turnover of £632,000 or less\n")  # a limit after the number
+    assert TURNOVER not in extract("We note turnover of £5,000 in the year\n")  # bare "of": nothing says it was had
+    assert high(extract("The company had a turnover of £5,000 in the year\n"), 5000)
+
+
+def test_nil_high_only_on_short_lines():  # 6; the line after "previous year" made up
+    found = extract("2022 2021 Lo INCOME Be . \ grants rec'd * 6590 5060 income deferred from previous year "
+                    "Total income - 7,590 6,060 Expenditure 3,000 2,500\n")
+    assert value(found, TURNOVER) == 0 and found[TURNOVER]["confidence"] == "review"
+    for line in ("Turnover - 2,997", "Turnover - 812"):
+        found = extract(line + "\n")
+        assert value(found, TURNOVER) == 0 and found[TURNOVER]["confidence"] == "high", line
+
+
+# ---------- Round 9b: statement-name headings in the wrong places (snippets real, dev split, unless marked made up) ----------
+def test_contents_page_statement_name_opens_no_income_rows():  # 1; the Debtors and Turnover-heading tables made up
+    doc = ("||Income and Expenditure Statement||\n||Notes to the Accounts||\n||AuditExemptionStatement |8||\n"
+           "||  Directors' Responsibilities Statements||\n||=||\n|Attachment||CIC34 ||88||\n")
+    assert TURNOVER not in extract(doc)  # (a): a valued row that is not an income row cancels the rows
+    assert TURNOVER not in extract("#### INCOME\n|Debtors|5,000|\n|Expenditure|4,000|\n")  # (a), plain heading line
+    found = extract("|Turnover|||\n|Grants|5,000|\n|Total|4,000|\n")  # (b): one row that does not equal the total
+    assert value(found, TURNOVER) == 4000 and found[TURNOVER]["confidence"] == "review"
+    assert high(extract("|Turnover|||\n|Grants|5,000|\n|Total|5,000|\n"), 5000)
+    assert high(extract("|Turnover|||\n|Grants|5,000|\n||=||\n"), 5000)  # (c): the nil mark is skipped, not the total
+
+
+def test_statement_name_in_balance_sheet_reserves_opens_no_income_rows():  # 2; all but the first three rows made up
+    rows = "|Total Net Assets||0|165.00|\n|Profit and Loss Account||||\n|TotalFunds:||0|165.00|\n"
+    assert TURNOVER not in extract(rows)
+    assert TURNOVER not in extract("||2022|2023|\n" + rows, "2023-03-31")  # prior year first: 165 is this year's
+    assert TURNOVER not in extract("|Income Statement|||\n|Grants|5,000|\n|TotalFunds:|5,000|\n")  # (a)
+    assert TURNOVER not in extract("|Profit and loss account|||\n||165|\n")  # (b): a total with no income row above
+    assert TURNOVER not in extract("|Net assets|165|\n|Profit and loss account|||\n|Grants|5,000|\n"
+                                   "|Expenditure|4,000|\n")  # (c): no income rows opened inside the reserves
+    assert high(extract("|Income Statement|2023|2022|\n|Grants and Funds|32440|18369|\n|Expenditure|31623|18015|\n"),
+                32440)  # Round 8 rule 2 still holds

@@ -2,7 +2,7 @@
 import pandas as pd
 
 from build_study_set import FIELDS
-from make_fills import join, make_fills, summarise
+from make_fills import TURNOVER, join, label_kind, make_fills, summarise
 
 CA = "current_assets"
 
@@ -29,7 +29,8 @@ def test_only_high_confidence_blank_pdf_cells_are_filled():
     fills = make_fills(join(study, ext))
     assert fills[["coyno", "field", "value"]].values.tolist() == [["00000001", CA, "100"]]
     assert fills.loc[0, "status"] == "parsed" and fills.loc[0, "raw"] == "Current assets 100"
-    s = summarise(join(study, ext)).set_index("field").loc[CA]
+    assert fills.loc[0, "label_kind"] == ""  # only turnover fills are classified
+    s = summarise(join(study, ext), fills).set_index("field").loc[CA]
     assert s["n_pdf_rows"] == 3 and s["n_product_blank"] == 2 and s["n_fills"] == 1
     assert s["coverage_before"] == round(1 / 3, 4) and s["coverage_after"] == round(2 / 3, 4)
 
@@ -42,3 +43,38 @@ def test_extraction_must_cover_study_set_once():
         except SystemExit:
             continue
         raise AssertionError("join should fail")
+
+
+def test_turnover_fills_get_label_kind_and_summary_breakdown():
+    study, ext = frame()
+    ext[TURNOVER] = ["5", "", "", ""]
+    ext[f"{TURNOVER}_confidence"] = "high"
+    ext[f"{TURNOVER}_raw"] = "|Grants|5|"
+    d = join(study, ext)
+    fills = make_fills(d)
+    assert fills.loc[fills["field"] == TURNOVER, "label_kind"].tolist() == ["component"]
+    s = summarise(d, fills)
+    kinds = s[s["label_kind"] != ""]
+    assert kinds[["field", "label_kind", "n_fills"]].values.tolist() == [[TURNOVER, "component", 1]]
+    assert kinds.iloc[0]["n_pdf_rows"] == ""
+
+
+def test_label_kind():
+    cases = {
+        "|Tumover|3|85,409|81,606|": "turnover",
+        "|Turnover|58,941|": "turnover",
+        "|Sales|12,000|": "turnover",
+        "|Trading income|4,500|": "turnover",
+        "|Total incoming resources||17,207.24|": "income_total",
+        "|Income|10,000|": "income_total",
+        "||26,645|": "section_total",
+        "|Total|26,645|": "section_total",
+        "|Grants|79,306|108,310|": "component",
+        "|Cost of sales and administrative expenses|5|": "component",
+        "Turnover for the year was £21,848": "turnover",
+        "Total income £776,120": "income_total",
+        "In the year under review the company received £12,000": "sentence",
+        "Donations £5,000": "plain_line",
+    }
+    for raw, kind in cases.items():
+        assert label_kind(raw) == kind, (raw, label_kind(raw))

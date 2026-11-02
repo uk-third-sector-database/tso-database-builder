@@ -163,9 +163,98 @@ bank, opening balance or balance at start row is now skipped (not counted, the r
 "Receipts" or "Total receipts" closes them as a cash statement (`Gate receipts & programme sales`
 is an income row).
 
+### Round 8 (income statements)
+
+Turnover from income-and-expenditure layouts with no Turnover row. Owner definition: the statement's
+total income counts; a sole income line is the total; cash receipts statements do not count. Most
+rules open the existing income-rows mechanism (component rows collected, a total or unlabelled row
+checked against their sum, a cost / expenditure / profit row ending them: one row `high` when its
+label is an income word, several summed `review`). (1) A plain line that is only an income heading
+(`#### INCOME`, Incomes, Revenue, Turnover, Incoming resources, Ordinary income/expense; no digits)
+opens the income rows of a table starting within the next three non-blank lines; a plain line with
+digits cancels it. (2) A year-heading or value-less row naming the statement (Income statement,
+Profit and loss (account), Income and expenditure (account), Statement of income, Income
+expenditure) opens the income rows below it (`|Income Statement|2023|2022|` + `|Grants and
+Funds|32440|`, then Expenditure = 32,440 `high`). Inside open income rows a row labelled with the
+word Turnover (`|Turnover|58,941|` under `Profit and loss account`) is the turnover itself (`high`)
+and closes them, not one row of a sum. (3) An income heading glued to the first income row
+(`|INCOME Donations|10,000|`, `|Income Fees|690|`: income followed by donations, grants, fees,
+subscriptions, sales, (project) funding, interest, trading, services or contracts) opens the income
+rows with that row as the first. (4) A merged label with both values in one cell may start with
+income, total income, revenue or sales as well as Turnover (`|income Expenditure|104,031
+(113,920)|` = 104,031 `high`); not income tax / from / funds / statement / reserve or an income and
+expenditure account or reserve. (5) On a plain line, when no turnover label starts the line, a total
+income / turnover / revenue / sales / incoming resources label anywhere on it counts, also with the
+T lost (`Profit & Loss otal income £2,201 79)` = 2,201.79); confidence as rule J. Not bare income.
+(6) A directors'-report sentence: (sales) turnover, then within 60 characters was / were / of /
+amounted to / totalled / reached, at most three marks, an optional £ and a money-shaped number
+(`Sales turnover in the year under review was £13,707`) = `high`. Not staff or stock turnover, not
+policy text (is recognised / measured, represents, comprises, arises, policy), not a year or a
+percentage, and not when threshold, limit, exceed, below or above comes between (`below the VAT
+threshold of £85,000`). (7) Table labels sales revenue, sales turnover, total turnover, income
+receivable / received, total income received, revenue income and trading income are turnover;
+income statement, income and expenditure account, income funds, deferred / accrued income, other
+(operating) income, investment income and interest income are not. (8) A table whose first value
+row (after year and £ heading rows only) is a lone income row (donations, grants, fees,
+subscriptions, sales, (project) funding, trading, services, contracts, grants and funds, donations
+and grants received, funding received, grant income, grants received; not interest) followed
+straight away by a cost / expenditure row: that row is the turnover (`|Grants|79,306|` then
+`|Projects expenditure|` = 79,306 `high`). More income rows after it are collected as usual; any
+other row, or the table ending first, drops it.
+
 `score.py` also writes `score_by_layout.csv` (agreement split by `layout`) when the extraction file
 has a `layout` column. Agreement rows carry `n_high` / `exact_rate_high` (rows where our value is
 `high` confidence) and the versus-product rows repeat their counts as `high_*` for those rows.
+
+### Round 9 (validation fixes)
+
+Fixes for wrong `high` turnovers found when validating Round 8 on the dev split. (1) A merged-label cell
+holding a number then exactly two digits is pounds and pence, one number, so it does not make a merged
+label (`|Sales, General and Administrative Expenses|£1,438 94|`, `|Income received in advance| 4,194
+00|||72796|||` give no turnover). The rest of a merged label must also be a second label: it may start with
+a cost / expense word (`Cost of sales`, `Administrative Expenses`, `Expenditure`), but a cost, expense,
+administrative, deferred, advance, payable or accrued word further on makes it one expense or creditor label
+that starts with an income word. Neither label matched the turnover table labels already (those must match
+in full; only the Turnover word takes two stray letters), so no change there. (2) Inside open income rows a
+row whose label is Note / Notes is a notes-column heading row: skipped, neither a total nor an income row
+(`|Notes|313 16 £|31315 £|` after a plain `Income` heading). (3) A cell holding a number then a thousands
+mark (`199 £000`, `8 £000`, `1998 £ 000`, `£k`) is a heading, not a value; the row still marks the table as
+£'000. A lone `£ 000` stays a zero (Round 6). (4) An unlabelled or total row with a nil value before any
+income row (`|Income|||` then `||=||`) is skipped and the income rows stay open. (5) Directors'-report
+sentence (Round 8 rule 6): not when include(s / d / ing), attributable, proportion, share, part, element or
+portion comes between the turnover word and the number (`Turnover also includes grant income of £30,480`);
+not when the turnover word follows "in (the)", "to (the)" or "of (the)", so it must be the subject (`... was
+included in the tumover for the year`); and a k after a £ amount is thousands, here and on plain lines
+(`Turnover reached £216k` = 216,000). (6) A plain-line dash or nil word is `high` only when at most one
+number and at most 30 characters follow it (`Turnover - 2,997` stays `high`; a garbled run-on line with
+`Total income - 7,590 6,060 Expenditure ...` is `review`).
+
+Round 9b (Round 8 rule 2, the statement-name heading, opened income rows in the wrong places). (1) A contents
+page (`Income and Expenditure Statement`, then `|AuditExemptionStatement |8|` and `||=||`) gave a nil turnover at
+`high`. (a) In income rows opened by a statement name or by a plain income heading line, a row with a value whose
+label is not blank, not a total and not an income word (Turnover labels, revenue, sales, income, fees, grants,
+donations, subscriptions, contracts, services, trading, funding, commission, interest) cancels them, as for the
+lone-income-row tables of Round 8 rule 8. (b) A total over a single income row is `high` only when it equals that
+row (within 1%), otherwise `review`; this also applies to staff-number tables with one category row. (c) A total or
+unlabelled row with a nil value is skipped, and the rows stay open, while the income rows above it add up to more
+than zero (the Round 9 rule already skipped it before any income row). (2) Balance-sheet reserves (`|Total Net
+Assets||0|165.00|`, `|Profit and Loss Account||||`, `|TotalFunds:||0|165.00|`) gave 165. (a) A row whose label
+starts total funds, total reserves, total equity, total net assets, capital and reserves, shareholders' funds,
+members' funds or total capital is never an income total: it cancels open income rows (so "Total funds raised"
+would too). (b) Income rows opened by a statement name take a total row only after at least one income row; a total
+straight below the name cancels them (a total labelled as turnover, such as `Total income`, is still taken as
+itself). (c) Once a table has a row labelled (total) net assets or capital and reserves, a statement name below it
+(`Profit and loss account` as a reserve) opens nothing.
+
+Round 9c (Round 8 rule 6, the directors'-report sentence, took the audit-exemption bullet `- Having a turnover of
+£632,000 or less` as a `high` turnover of 632,000 when the real income was 0): "of" counts as the verb only when
+achieved, generated, recorded, reported, had, has, with, made, delivered, produced, saw or total comes in the 40
+characters of the same sentence before the turnover word (`The company had a turnover of £5,000`; bare `turnover of
+£X` gives nothing); a limit word within 40 characters after the number (or less / more / under / over, (not) more
+than, less than, exceed(ing), threshold, limit, exempt, qualif-, small compan-, micro, criteria, conditions) drops
+the match (`... its turnover of £1,200,000 does not exceed the threshold`); and a line that starts with a list marker
+(-, •, *, (a), a), i.) then having / has / with and the turnover word (the s.477 / s.382 conditions) gives no
+sentence turnover.
 
 ## Fills (v1)
 
@@ -179,6 +268,23 @@ or lacks any study-set row.
     uv run --with-requirements ../../test-requirements.txt pytest test_make_fills.py
 
 Writes `output/proposed_fills.csv` (one row per filled cell: `uid`, `coyno`, `year_end_date`,
-`field`, `value`, `status`, `layout`, `raw`, `file_path`, `run_code`) and
+`field`, `value`, `status`, `layout`, `raw`, `label_kind`, `file_path`, `run_code`) and
 `output/proposed_fills_summary.csv` (per field, on PDF-route rows: rows, product blanks, fills and
-product coverage before and after).
+product coverage before and after; then one row per turnover `label_kind` with its fill count,
+other columns blank, `label_kind` blank on the per-field rows).
+
+`label_kind` says what a turnover fill's figure was labelled (blank for the other four fields). It
+is read from `raw`: for a table row (`|label|...|`) the label cell, for a plain line its first 60
+characters, squashed to lowercase letters. The first that applies:
+
+- `turnover`: a Turnover spelling (turnover, tumover, turmover, tarnover, turriover, tumnover,
+  urnover), revenue, sales (not "sales and administrative"), trading income or income receivable.
+- `income_total`: total income, (total) incoming resources, or a bare income label (income,
+  incomes, gross income, income received, income and grants).
+- `section_total`: a table row with no label or labelled just Total(s): the total row of an income
+  section.
+- `component`: any other table row (grants, donations, fees...): a sole income line taken as the
+  total.
+- `sentence`: a plain line saying "for the year", "for the period", "in the year" or "under
+  review".
+- `plain_line`: any other plain line.

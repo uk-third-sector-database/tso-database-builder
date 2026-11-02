@@ -36,6 +36,7 @@ FOLLOWS_WINDOW = 6  # lines after an employees label without a number in which a
 PROGRESS_EVERY = 10_000
 SEED = 42
 TO_WINDOW = 3  # lines after a plain "Turnover" heading line in which its value line is read
+TO_HEAD_WINDOW = 3  # non-blank lines after a plain "Income" heading line in which a table opens its income rows
 RUNON_CELL = 120  # a table label cell longer than this is a whole statement run into one cell: read as a plain line
 
 # ---------- text preparation ----------
@@ -91,9 +92,13 @@ SPACED_000 = re.compile(r"£\s+000(?![\d,.])")  # "£ 000": a heading only besid
 DOC_THOUSANDS = re.compile(r"nearest\s*£\s*['’]?\s*000|nearest\s+thousand"
                            r"|(?:presented|stated|expressed|shown)\s+in\s+(?:£\s*['’]?\s*000|thousands)", re.I)
 YEAR_HEAD = re.compile(r"\s*(?:19[89]\d|20[0-3]\d)\s*(?:£\s*['’]?\s*(?:000|k)?|no\.?)\s*", re.I)  # "2018 £", "2020 No."
-HEAD_VALUE = re.compile(r"£\s*(\(?\d[\d,. ]*\)?)[\s.]*$")  # "Year to 31 Oct 19 £ 395,398": a heading cell ending in its value
+HEAD_VALUE = re.compile(r"£\s*(?!000[\s.]*$)(\(?\d[\d,. ]*\)?)[\s.]*$")  # "Year to 31 Oct 19 £ 395,398": a heading
+#                    cell ending in its value; not "£ 000" (thousands)
+# "199 £000", "8 £000", "1998 £ 000": a number then a trailing thousands mark is a heading, never a value (Round 9)
+TAIL_000 = re.compile(r"\d\D*£\s*['’]?\s*(?:000|k)[\s.]*$", re.I)
 # "Turnover/income - 413", "Turnover co . . - 904": this year a dash (after marks or up to 3 junk letters), then last year's
-DASH_NIL = re.compile(r"[\s:;.,_£]*(?:[a-z]{1,3}[\s:;.,_£]*)?[-–—]\s+\(?\d", re.I)
+DASH_NIL = re.compile(r"[\s:;.,_£]*(?:[a-z]{1,3}[\s:;.,_£]*)?[-–—]\s+(?=\(?\d)", re.I)
+NIL_TAIL = 30  # characters allowed after a plain-line dash or nil word for it to be high (Round 9)
 MONEY_SHAPED = r"\(?\d{1,3}(?:,\d{3})+(?:\.\d\d)?\)?|\(?\d{3,}(?:\.\d\d)?\)?"  # "98,854", "(1,234)", "25539.23"
 NUMBER_LINE = re.compile(r"#*\s*£?\s*(" + MONEY_SHAPED + r")(?:\s+£?\s*(?:" + MONEY_SHAPED + r"))?\s*")  # "98,854 79,898"
 TO_STOP = re.compile(r"cost|expens|expenditure|charge|payment|wage|salar|depreciation|purchase|overhead|feespaid"
@@ -161,7 +166,7 @@ def cell_value(cell: str, money: bool = True) -> tuple[float | None, str]:
     """(value, status) of a table cell; status parsed, nil, or "" for no value. Stray OCR marks
     around digits are ignored. A year, date or period heading ending in £ and a money-shaped number
     gives that number."""
-    if YEAR_HEAD.fullmatch(cell):  # a column heading, never a value
+    if YEAR_HEAD.fullmatch(cell) or TAIL_000.search(cell):  # a column heading ("2018 £", "199 £000"), never a value
         return None, ""
     s = clean_cell(cell)
     t = heading_value(s) if PERIOD_CELL.search(s) or DATE.search(s) else None
@@ -238,7 +243,8 @@ def scan(seg: str, money: bool, max_letters: int | None) -> tuple[float, str, st
     """First usable number in the text after a label: skips years, dates, percentages, note
     references, numbers joined to a letter on either side ("1s", OCR for "is"; "A788", OCR for 1788)
     and (for counts) £ amounts; gives up once more than max_letters letters pass. Money: a dash then a
-    number ("Turnover - 413") is this year's nil, and two digits after one space are pence ("4919 89").
+    number ("Turnover - 413") is this year's nil, two digits after one space are pence ("4919 89"), and
+    a k after a £ amount is thousands ("£216k" = 216,000).
     Returns (value, status, the number as written ("" for a dash or nil word), letters passed before it,
     position in seg just after it)."""
     d = DASH_NIL.match(seg) if money else None
@@ -260,8 +266,10 @@ def scan(seg: str, money: bool, max_letters: int | None) -> tuple[float, str, st
         before = seg[max(0, m.start() - 12):m.start()].lower()
         after = seg[m.end():m.end() + 12]
         start, end = m.start() + len(tok) - len(tok.lstrip()), m.start() + len(tok.rstrip())  # the number, no spaces
+        kilo = re.match(r" ?k\b", seg[end:], re.I) if money and before.rstrip().endswith("£") else None
         if (after[:1] in ("%", "/") or MONTH_AFTER.match(after) or MONTH_BEFORE.search(before)
-                or "note" in before[-6:] or seg[end:][:1].isalpha() or (start and seg[start - 1].isalpha())):
+                or "note" in before[-6:] or (seg[end:][:1].isalpha() and not kilo)
+                or (start and seg[start - 1].isalpha())):
             continue
         if YEAR.fullmatch(core) and not before.rstrip().endswith("£"):
             continue
@@ -272,6 +280,8 @@ def scan(seg: str, money: bool, max_letters: int | None) -> tuple[float, str, st
         v = to_number(tok, money)
         if v is None:
             continue
+        if kilo:  # "Turnover reached £216k" = 216,000 (Round 9)
+            return v * 1000, "nil" if v == 0 else "parsed", tok.rstrip() + kilo.group(), letters, end + kilo.end()
         p = PENCE.match(seg, end) if money and not re.search(r"[.)]", tok) else None
         if p:  # "21,818 53" = 21,818.53; not "643 291" or "12,345 67,890"
             v, tok = to_number(tok.strip() + "." + p.group(1)) or v, tok.rstrip() + p.group()
@@ -286,9 +296,35 @@ TURNOVER_WORD = r"(?:t(?:u(?:rn|m|rm|rri|mn)|arn)over|urnover)"
 TURNOVER_RE = re.compile(TURNOVER_WORD)  # the word alone ("##### Turnover"), or at the start of two merged labels
 TO_INCOME = re.compile(TURNOVER_WORD + r"|revenue|sales|income|fees|grant|donat|subscription|contract|service"
                        r"|trading|funding|commission")  # an income row's label under a "Turnover" heading
+# Round 8 (income statements with no Turnover row). A plain heading line that opens the next table's income rows
+INCOME_HEADING = re.compile(r"incomes?|revenue|" + TURNOVER_WORD + r"|incomingresources|ordinaryincomeexpense")
+# a value-less or year-heading row naming the statement (squashed label starts with it) opens the income rows below
+STATEMENT_HEAD = re.compile(r"incomestatement|profitandloss|incomeandexpenditure|statementofincome|incomeexpenditure")
+INCOME_PART = r"donations?|grants?|fees|subscriptions?|sales|(?:project)?funding|interest|trading|services?|contracts?"
+INCOME_GLUED = re.compile(r"incomes?(?=" + INCOME_PART + r")")  # "|INCOME Donations|10,000|": heading + first row
+# an income or component row's label (searched); any other valued row cancels income rows opened by a statement name
+# or a plain income heading line ("|AuditExemptionStatement |8|" on a contents page; Round 9b)
+INCOME_ROW = re.compile(TO_INCOME.pattern + r"|" + INCOME_PART)
+# balance-sheet reserves totals (squashed label starts with one): never an income total, they cancel the income rows
+RESERVE_TOTALS = ("totalfunds", "totalreserves", "totalequity", "totalnetassets", "capitalandreserves",
+                  "shareholdersfunds", "membersfunds", "totalcapital")
+# a row starting the reserves part of a balance sheet: no statement name below it opens income rows (Round 9b)
+RESERVES_HEAD = re.compile(r"(?:total)?netassets|capitalandreserves")
+# a lone income row starting a table, the turnover when a stop row follows it (no "interest": a finance-costs note)
+SOLE_INCOME = re.compile(r"donations?|grants?|fees|subscriptions?|sales|(?:project)?funding|trading|services?"
+                         r"|contracts?|grantsandfunds|donationsandgrantsreceived|fundingreceived|grantincome|grantsreceived")
+# "|income Expenditure|104,031 (113,920)|": an income label merged with the next, both values in one cell
+MERGED_HEAD = re.compile(TURNOVER_WORD + r"|(?:total)?income(?!tax|from|funds?|statement|reserve"
+                         r"|(?:and)?expenditure(?:account|reserve))|revenue(?!reserve|account)|sales")
+# the rest of a merged label: a cost / expense label straight after the income word is the next row ("Cost of sales")
+NEXT_LABEL = re.compile(TO_STOP.pattern + r"|administrative")
+# ...but these words further on make it one expense or creditor label that starts with an income word ("Sales,
+# General and Administrative Expenses", "Income received in advance"; Round 9)
+ONE_LABEL = re.compile(NEXT_LABEL.pattern + r"|deferred|advance|payable|accrued")
 ROW_LABELS = {  # fullmatch on the squashed table label
     TURNOVER: re.compile(r"(?:total)?(?:" + TURNOVER_WORD + r"(?:revenue|sales|income|[a-z]{0,2})"  # "Turnover an"
-                         r"|revenue|sales|income|salesincome|feesreceived|incomingresources|grossincome"
+                         r"|revenue(?:income)?|sales(?:income|revenue|" + TURNOVER_WORD + r")?"
+                         r"|income(?:receivable|received)?|feesreceived|incomingresources|grossincome|tradingincome"
                          r"|incomeandgrants)(?:total)?"),
     CA: re.compile(r"(?:total)?currentassets?(?:total)?"),
     CR: re.compile(r"(?:creditors?|amounts?|falling)[a-z]{0,30}?w[il]th[il]n(?:one)?years?[a-z]{0,6}"
@@ -311,6 +347,29 @@ TEXT_LABELS = {  # search in a squashed plain line (flattened statements)
 TEXT_HIGH = re.compile(r"(?:total)?(?:" + TURNOVER_WORD + r"|income|revenue)|sales(?:income)?"
                        r"|totalincomingresources")  # plain-line turnover labels that can be high (rule J)
 TEXT_MAX_LETTERS = 8  # letters allowed between a label and its number on a plain line
+# a total income label anywhere on a plain line, "otal" with its T lost to OCR (Round 8 rule 5); not bare "income"
+TOTAL_ANYWHERE = re.compile(r"(?P<lab>t?otal(?:income|" + TURNOVER_WORD + r"|revenue|sales|incomingresources))")
+# a directors'-report sentence: "Sales turnover in the year under review was £13,707" (Round 8 rule 6). The verb sits
+# right before the number, so policy text ("Turnover is recognised ...") and thresholds ("... threshold of £85,000") fail.
+# Round 9: the turnover word is the subject, not the object ("... was included in the turnover ... of £750"), no part
+# or share of it ("Turnover also includes grant income of £30,480"), and "£216k" is 216,000
+REPORT_TURNOVER = re.compile(r"\b(?<!staff )(?<!stock )(?<!in the )(?<!to the )(?<!of the )(?<!in )(?<!to )(?<!of )"
+                             r"(?:sales\s+)?" + TURNOVER_WORD
+                             + r"(?!\s*(?:is\s+recogn|is\s+measured|represents|comprises|arises|policy))"
+                             r"(?:(?!threshold|limit|exce|below|above|\b(?:includ(?:e|es|ed|ing)|attributable|proportion"
+                             r"|share|part|element|portion)\b).){0,60}?"
+                             r"\b(?P<verb>was|were|of|amounted\s+to|totall?ed|reached)[^\w£]{0,3}(?P<pound>£)?\s?(?P<num>"
+                             + MONEY_SHAPED + r")(?P<k>\s?k\b)?(?!\s*%)")
+# Round 9c: audit-exemption conditions ("- Having a turnover of £632,000 or less") are not the company's turnover.
+# "of" is the verb only after a word saying the company had it, within the sentence's last 40 characters
+REPORT_OF_SUBJECT = re.compile(r"\b(?:achieved|generated|recorded|reported|had|has|with|made|delivered|produced|saw"
+                               r"|total)\b")
+# a limit within 40 characters after the number ("more than" covers "not more than", "exceed" covers "exceeding")
+REPORT_LIMIT = re.compile(r"\bor\s+(?:less|more|under|over)\b|(?:less|more)\s+than|exceed|threshold|limit|exempt"
+                          r"|qualif|small\s+compan|micro|criteria|conditions")
+# a list item stating a s.477 / s.382 condition: "-", "•", "*", "(a)", "a)" or "i." then having / has / with
+CONDITION_ITEM = re.compile(r"\s*(?:[-•*]|\(?[a-z0-9]{1,4}\)|(?:[a-z]|[ivx]+|\d{1,2})\.)\s*(?:having|has|with)\b"
+                            r".{0,40}?" + TURNOVER_WORD)
 EMP_STEM = r"(?:(?<!un)(?:em|ern|en)ploy[a-z]{0,4})"  # employees, employed, OCR "employces", "ernployees"
 EMP_LABEL = re.compile(r"(?:average|avg)[a-z]{0,12}?numberof[a-z]{0,8}?(?:" + EMP_STEM + r"|staff|persons)"
                        r"|numberof[a-z]{0,8}?(?:" + EMP_STEM + r"|staff)|staffnumbers|averageheadcount")
@@ -368,15 +427,21 @@ def field_label(lab: str) -> str | None:
 
 
 def merged_turnover(lab: str, cells: list[str], start: int, v: float) -> bool:
-    """Two labels merged into one cell with both values in one cell ("|Turnover Cost of sales|57745 (9576)|"):
-    the label starts with Turnover and this year's cell (the one whose first number is v) holds two or
-    more numbers. The first is the turnover; a year at the start of the cell ("2013 £ 347,795") is not a number."""
-    if not TURNOVER_RE.match(lab):
+    """Two labels merged into one cell with both values in one cell ("|Turnover Cost of sales|57745 (9576)|",
+    "|income Expenditure|104,031 (113,920)|"): the label starts with Turnover, income, total income, revenue
+    or sales and this year's cell (the one whose first number is v) holds two or
+    more numbers. The first is the turnover; a year at the start of the cell ("2013 £ 347,795") is not a number,
+    nor are pence after a space ("£1,438 94" is one number). The rest of the label must be a second label, not
+    the rest of one expense or creditor label ("Income received in advance"; Round 9)."""
+    m = MERGED_HEAD.match(lab)  # Turnover, (total) income, revenue or sales first (Round 8 rule 4)
+    if not m or (ONE_LABEL.search(lab[m.end():]) and not NEXT_LABEL.match(lab[m.end():])):
         return False
     for c in cells[start:]:
         toks = TOKEN.findall(clean_cell(c))
         if toks and YEAR.fullmatch(toks[0].strip("() ")):
             toks = toks[1:]
+        if len(toks) == 2 and re.fullmatch(r"\s*\d\d\s*", toks[1]):
+            toks = toks[:1]  # "£1,438 94", "4,194 00": pounds and pence (Round 9)
         if len(toks) >= 2 and to_number(toks[0]) == v:
             return True
     return False
@@ -385,7 +450,24 @@ def merged_turnover(lab: str, cells: list[str], start: int, v: float) -> bool:
 # ---------- table rows ----------
 def new_table() -> dict:
     return {"notes": None, "notes_ncells": 0, "years": [], "prior_first": False, "ncells": 0, "rows": [],
-            "carry": ""}
+            "carry": "", "opened_by": "", "reserves": False}
+
+
+def open_section(table: dict, rows: list | None = None, opened_by: str = "") -> None:
+    """Start collecting this table's income rows (see table_row and finish_turnover). opened_by "implicit": a lone
+    income row at the top of a table with no heading (Round 8 rule 8); only a stop row (the row is the turnover),
+    a total or more income rows may follow it, and it is dropped if the table ends first. "statement" (a row naming
+    the statement) and "income_line" (a plain income heading line above the table): a valued row that is not an
+    income row cancels them, and a "statement" section takes a total only after an income row (Round 9b)."""
+    table["to_section"], table["opened_by"] = rows or [], opened_by
+
+
+def section_head(lab: str, table: dict) -> str:
+    """What a heading row opening income rows is: "turnover" (a Turnover label), "statement" (a statement name,
+    Round 8 rule 2; not inside the reserves part of a balance sheet, Round 9b), else ""."""
+    if field_label(lab) == TURNOVER:
+        return "turnover"
+    return "statement" if STATEMENT_HEAD.match(lab) and not table["reserves"] else ""
 
 
 def set_years(table: dict, years: list[tuple[int, int]], ncells: int, year_end: int | None) -> None:
@@ -534,9 +616,10 @@ def glued_total(cells: list[str], start: int, v: float) -> float | None:
 
 def checked_total(v: float, status: str, cats: list[float], cells: list[str], start: int,
                   scale: int) -> tuple[float, str, str]:
-    """A total row against the two or more category rows above it: within 1% -> high; else, if a
-    split leading digit glued on makes it match -> that (review); else the total as read (review)."""
-    if len(cats) < 2:
+    """A total row against the category rows above it (one or more; a single row must equal it too, Round 9b):
+    within 1% -> high; else, if a split leading digit glued on makes it match -> that (review); else the total
+    as read (review). No category rows: review."""
+    if not cats:
         return v, status, "review"
     if near(v, sum(cats)):
         return v, status, "high"
@@ -627,6 +710,8 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
     carry, table["carry"] = table["carry"], ""
     if carry and lab and not field_label(lab) and field_label(carry + lab):  # label split over two rows
         label = lab = carry + lab  # "Creditors: amounts falling due" + "within one year"
+    if RESERVES_HEAD.match(lab):  # "|Total Net Assets||0|165.00|": the reserves part of a balance sheet (Round 9b)
+        table["reserves"] = True
     for i in range(start, len(cells)):
         if squash(cells[i]) in ("note", "notes") and not re.search(r"\d", cells[i]):
             table["notes"], table["notes_ncells"] = i, len(cells)
@@ -645,8 +730,8 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
         table["rows"].append(("hdr", None, s))
         if EMP_LABEL.search(label):
             start_emp_section(table, ctx)
-        elif field_label(lab) == TURNOVER and wanted(ctx, TURNOVER):  # "|TURNOVER|Note|2015 £|2014 £|":
-            table["to_section"] = []  # its value is on the rows below
+        elif wanted(ctx, TURNOVER) and (kind := section_head(lab, table)):
+            open_section(table, opened_by=kind)  # "|TURNOVER|Note|2015 £|2014 £|", "|Income Statement|2023|2022|"
         return
     merged = merged_years(cells, start)
     if merged:
@@ -684,22 +769,43 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
     if sec is not None:
         if TURNOVER in ctx["found"]:
             table["to_section"] = None
-        elif CASH_BALANCE.search(lab):  # "Opening Balance" between income rows: not income, not their end
-            return
+        elif CASH_BALANCE.search(lab) or label in ("note", "notes"):  # "Opening Balance" between income rows: not
+            return  # income, not their end; "|Notes|313 16 £|31315 £|": a notes-column heading row (Round 9)
+        elif lab.startswith(RESERVE_TOTALS):  # "|TotalFunds:||0|165.00|": a balance sheet's reserves, never the
+            table["to_section"] = None  # income total (Round 9b)
         elif (TO_STOP.search(lab) or lab.endswith("ofsales") or field in BALANCE  # "ostofsales": C lost
               or lab.startswith(("receipts", "totalreceipts")) or lab == "receipt"):  # a cash statement, not "Gate receipts"
             finish_turnover(table, ctx)
         elif val is not None:
             if lab == "" or lab.startswith("total"):
-                v, st, conf = checked_total(val[0], val[1], [r[0] for r in sec], cells, start,
-                                            1000 if raw.endswith("[x1000]") else 1)
-                take(ctx, TURNOVER, v, st, raw, conf if len(sec) >= 2 else "high")
-                table["to_section"] = None
+                if val[1] == "nil" and (not sec or sum(r[0] for r in sec) != 0):
+                    return  # "||=||": a nil mark before any income row (Round 9) or under non-zero ones (Round 9b)
+                if sec or table["opened_by"] != "statement":
+                    v, st, conf = checked_total(val[0], val[1], [r[0] for r in sec], cells, start,
+                                                1000 if raw.endswith("[x1000]") else 1)
+                    take(ctx, TURNOVER, v, st, raw, conf if sec else "high")
+                    table["to_section"] = None
+                    return
+                table["to_section"] = None  # a total straight under a statement name, no income row read (Round 9b)
+            elif field == TURNOVER and TURNOVER_RE.search(lab):  # "|Turnover|58,941|" under "Profit and loss account":
+                table["to_section"] = None  # the turnover itself, taken below, not one row of a sum (Round 8 rule 2)
+            elif table["opened_by"] == "implicit" and not SOLE_INCOME.fullmatch(lab):
+                table["to_section"] = None  # a lone income row followed by some other row: not an income table
+            elif (table["opened_by"] in ("statement", "income_line") and field != TURNOVER
+                  and not INCOME_ROW.search(lab)):  # "|AuditExemptionStatement |8|" under a contents-page
+                table["to_section"] = None  # "Income and Expenditure Statement": not an income table (Round 9b)
             else:
                 sec.append((val[0], val[1], raw, lab))
-            return
-    elif field == TURNOVER and val is None and wanted(ctx, TURNOVER) and heading_only(cells, start):
-        table["to_section"] = []  # not "|Income|1||0|": a note number and a blank this-year cell
+                return
+    elif ((kind := section_head(lab, table)) and val is None and wanted(ctx, TURNOVER)
+          and heading_only(cells, start)):
+        open_section(table, opened_by=kind)  # not "|Income|1||0|": a note number and a blank this-year cell
+    elif field is None and val is not None and wanted(ctx, TURNOVER):
+        g = INCOME_GLUED.match(lab)
+        if g:  # "|INCOME Donations||10,000|": the heading glued to the first income row (Round 8 rule 3)
+            open_section(table, [(val[0], val[1], raw, lab[g.end():])])
+        elif SOLE_INCOME.fullmatch(lab) and all(r[0] == "hdr" or r[:2] == ("", None) for r in table["rows"][:-1]):
+            open_section(table, [(val[0], val[1], raw, lab)], "implicit")  # "|Grants|79,306|" first (rule 8)
     if val is None or field is None or not wanted(ctx, field):
         return
     v, status, alt = val
@@ -721,7 +827,8 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
 
 
 def finish_turnover(table: dict, ctx: dict) -> None:
-    """End of the income rows under a "Turnover" heading with no total row: one row is the
+    """End of the income rows under a "Turnover" or "Income" heading (a heading row, a statement name such as
+    "Income Statement", a plain "INCOME" line above the table, or none: Round 8) with no total row: one row is the
     turnover (high when its label is blank, a total or an income word, else review); several are
     summed (review)."""
     sec, table["to_section"] = table.get("to_section"), None
@@ -748,6 +855,7 @@ def in_thousands(ctx: dict, v: float, s: str) -> tuple[float, str]:
 def text_line(s: str, ctx: dict) -> None:
     low = s.lower()
     found = ctx["found"]
+    ctx["to_head"] = 0 if re.search(r"\d", s) else max(0, ctx["to_head"] - 1)  # see the "#### INCOME" heading below
     if ctx["to_next"]:  # the first line after a plain "Turnover" heading: only one or two money-shaped numbers
         ctx["to_next"] = 0
         m = NUMBER_LINE.fullmatch(s)
@@ -770,6 +878,8 @@ def text_line(s: str, ctx: dict) -> None:
     if not re.search(r"\d|nil|none", low):
         if wanted(ctx, TURNOVER) and TURNOVER_RE.fullmatch(squash(s)):  # "##### Turnover": value on a later line
             ctx["to_next"] = TO_WINDOW
+        if wanted(ctx, TURNOVER) and INCOME_HEADING.fullmatch(squash(s)):  # "#### INCOME": a table starting within
+            ctx["to_head"] = TO_HEAD_WINDOW  # the next three non-blank lines holds the income rows (Round 8 rule 1)
         if EMPLOYEES not in found:
             if NO_EMP.search(s):
                 take(ctx, EMPLOYEES, 0.0, "nil", s)
@@ -798,6 +908,8 @@ def text_line(s: str, ctx: dict) -> None:
         if not wanted(ctx, f):
             continue
         m = pat.search(sq)
+        if not m and f == TURNOVER:  # "Miscellaneous Income 130.00 Total income 130 00": a total later on the line
+            m = TOTAL_ANYWHERE.search(sq)
         if not m:
             continue
         end = idx[m.end() - 1] + 1
@@ -821,13 +933,33 @@ def text_line(s: str, ctx: dict) -> None:
         # punctuation, £ or spaces between ("Income of £3,358" is review), or a dash / nil word at most
         # two junk letters on ("Turnover co . . - 904"). Bare "Income" also needs an expenditure word after
         # the number ("Income £699 Expenses £375"); a report sentence after the number makes it review.
-        tight = f == TURNOVER and TEXT_HIGH.fullmatch(m.group("lab")) and (
+        lab = m.group("lab") if f == TURNOVER else ""
+        lab = "t" + lab if lab.startswith("otal") else lab  # "otal income": T lost
+        tight = f == TURNOVER and TEXT_HIGH.fullmatch(lab) and (
             letters <= 2 if not tok else letters == 0 and BIG.search(tok))
-        if tight and m.group("lab") == "income" and not EXPENDITURE_WORD.search(low[pos:]):
+        if tight and lab == "income" and not EXPENDITURE_WORD.search(low[pos:]):
             tight = False
+        if tight and not tok and (len(TOKEN.findall(s[pos:])) > 1 or len(s[pos:].strip()) > NIL_TAIL):
+            tight = False  # a dash or nil word on a long garbled line: more than last year's figure follows (Round 9)
         if tight and sum(ch.isalpha() for ch in re.split(r"\d", s[pos:], maxsplit=1)[0]) > NARRATIVE_LETTERS:
             tight = False
         take(ctx, f, v, status, raw, "high" if tight else "review")
+
+    if not wanted(ctx, TURNOVER) or CONDITION_ITEM.match(low):
+        return
+    for m in REPORT_TURNOVER.finditer(low):  # "Sales turnover in the year under review was £13,707"
+        if YEAR.fullmatch(m.group("num").strip("()")) or REPORT_LIMIT.search(low[m.end():m.end() + 40]):
+            continue
+        before = re.split(r"[.!?;:]\s", low[max(0, m.start() - 40):m.start()])[-1]  # this sentence only (Round 9c)
+        if m.group("verb") == "of" and not REPORT_OF_SUBJECT.search(before):
+            continue
+        v = to_number(m.group("num"))
+        if v is not None:
+            if m.group("pound") and m.group("k"):
+                v *= 1000  # "turnover reached £216k" = 216,000 (Round 9)
+            v, raw = in_thousands(ctx, v, s)
+            take(ctx, TURNOVER, v, "nil" if v == 0 else "parsed", raw, "high")
+        break
 
 
 # ---------- accounting identity ----------
@@ -923,7 +1055,8 @@ def reconcile(found: dict, template: bool = False, block=None, cr_block=None) ->
 def extract(text: str, year_end: str = "") -> dict[str, dict]:
     """field -> {value, status, confidence, raw} for the fields found in one document."""
     ctx: dict = {"found": {}, "pending": 0, "follows": 0, "ca_closed": False, "ca_block": None,
-                 "cr_block": None, "emp_lines": [], "to_next": 0, "doc_thousands": bool(DOC_THOUSANDS.search(text)),
+                 "cr_block": None, "emp_lines": [], "to_next": 0, "to_head": 0,
+                 "doc_thousands": bool(DOC_THOUSANDS.search(text)),
                  "year": int(year_end[:4]) if year_end[:4].isdigit() else None,
                  "template": layout_of(text) == "online_template"}
     table = None
@@ -936,7 +1069,11 @@ def extract(text: str, year_end: str = "") -> dict[str, dict]:
             ctx["to_next"] = 0  # a table ends a plain "Turnover" heading's look-ahead
             if SEPARATOR.fullmatch(s):
                 continue
-            table = table or new_table()
+            if table is None:
+                table = new_table()
+                if ctx["to_head"] and wanted(ctx, TURNOVER):  # "#### INCOME" just above: its income rows
+                    open_section(table, opened_by="income_line")
+                ctx["to_head"] = 0
             table_row(s, table, ctx)
         else:
             if table is not None:
@@ -963,6 +1100,8 @@ def end_table(table: dict, ctx: dict) -> None:
         if isinstance(ctx[key], list):
             ctx[key] = "done"
     finish_breakdown(table, ctx)
+    if table["opened_by"] == "implicit":
+        table["to_section"] = None  # a lone income row with no stop row after it: not taken (Round 8 rule 8)
     finish_turnover(table, ctx)
 
 

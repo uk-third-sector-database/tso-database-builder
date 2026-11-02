@@ -9,6 +9,7 @@ Usage: python make_fills.py [--study-set ...] [--extraction ...] [--out-dir ...]
 from __future__ import annotations
 
 import argparse
+import re
 from pathlib import Path
 
 import pandas as pd
@@ -17,6 +18,25 @@ from build_study_set import FIELDS, KEY, OUT_DIR, write_csv_atomic
 
 PDF_ROUTE = "pdf_extraction"
 CONTEXT = ["file_path", "run_code", "source_file"]  # product context carried into the fills, where present
+TURNOVER = "turnover_gross_operating_revenue"
+TURNOVER_WORDS = ("turnover", "tumover", "turmover", "tarnover", "turriover", "tumnover", "urnover",
+                  "revenue", "tradingincome", "incomereceivable")
+BARE_INCOME = {"income", "incomes", "grossincome", "incomereceived", "incomeandgrants"}
+SENTENCE = re.compile(r"for the (?:year|period)|in the year|under review", re.I)
+
+
+def label_kind(raw: str) -> str:
+    """What a turnover fill's figure was labelled, from its raw text (see README, Fills)."""
+    raw = raw.lstrip()
+    table = raw.startswith("|")
+    label = re.sub(r"[^a-z]", "", (raw.split("|")[1] if table else raw[:60]).lower())
+    if any(w in label for w in TURNOVER_WORDS) or "sales" in label.replace("salesandadministrative", ""):
+        return "turnover"
+    if "totalincome" in label or "incomingresources" in label or label in BARE_INCOME:
+        return "income_total"
+    if table:
+        return "section_total" if label in ("", "total", "totals") else "component"
+    return "sentence" if SENTENCE.search(raw) else "plain_line"
 
 
 def read(path: Path) -> pd.DataFrame:
@@ -53,25 +73,31 @@ def make_fills(d: pd.DataFrame) -> pd.DataFrame:
     parts = []
     for f in FIELDS:
         g = d[fill_mask(d, f)]
+        raw = col(g, f"{f}_raw")
         parts.append(pd.DataFrame({
             "uid": g["uid"], "coyno": g["coyno"], "year_end_date": g["year_end_date"], "field": f,
             "value": g[f], "status": col(g, f"{f}_status"), "layout": col(g, "layout"),
-            "raw": col(g, f"{f}_raw"), **{c: g[c] for c in context}}))
+            "raw": raw, "label_kind": raw.map(label_kind) if f == TURNOVER else "", **{c: g[c] for c in context}}))
     out = pd.concat(parts, ignore_index=True)
     return out.sort_values(KEY + ["field"]).reset_index(drop=True)
 
 
-def summarise(d: pd.DataFrame) -> pd.DataFrame:
-    """Per field, on PDF-route rows: blanks, fills and product coverage before and after."""
+def summarise(d: pd.DataFrame, fills: pd.DataFrame) -> pd.DataFrame:
+    """Per field, on PDF-route rows: blanks, fills and product coverage before and after;
+    then turnover fills per label_kind (other columns blank)."""
     pdf = d["source_dataset"] == PDF_ROUTE
     n = int(pdf.sum())
     rows = []
     for f in FIELDS:
         blank = pdf & (d[f"cur_{f}"] == "")
         filled = int(fill_mask(d, f).sum())
-        rows.append({"field": f, "n_pdf_rows": n, "n_product_blank": int(blank.sum()), "n_fills": filled,
+        rows.append({"field": f, "label_kind": "", "n_pdf_rows": n, "n_product_blank": int(blank.sum()),
+                     "n_fills": filled,
                      "coverage_before": round((n - blank.sum()) / n, 4) if n else 0.0,
                      "coverage_after": round((n - blank.sum() + filled) / n, 4) if n else 0.0})
+    kinds = fills.loc[fills["field"] == TURNOVER, "label_kind"].value_counts().sort_index()
+    rows += [{"field": TURNOVER, "label_kind": k, "n_pdf_rows": "", "n_product_blank": "", "n_fills": int(v),
+              "coverage_before": "", "coverage_after": ""} for k, v in kinds.items()]
     return pd.DataFrame(rows)
 
 
@@ -83,7 +109,8 @@ def main() -> None:
     a = ap.parse_args()
 
     d = join(read(a.study_set), read(a.extraction))
-    fills, summary = make_fills(d), summarise(d)
+    fills = make_fills(d)
+    summary = summarise(d, fills)
     a.out_dir.mkdir(parents=True, exist_ok=True)
     write_csv_atomic(fills, a.out_dir / "proposed_fills.csv")
     write_csv_atomic(summary, a.out_dir / "proposed_fills_summary.csv")
