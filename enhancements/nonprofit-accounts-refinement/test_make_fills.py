@@ -64,7 +64,7 @@ def test_label_kind():
         "|Tumover|3|85,409|81,606|": "turnover",
         "|Turnover|58,941|": "turnover",
         "|Sales|12,000|": "turnover",
-        "|Trading income|4,500|": "turnover",
+        "|Trading income|4,500|": "component",
         "|Total incoming resources||17,207.24|": "income_total",
         "|Income|10,000|": "income_total",
         "||26,645|": "section_total",

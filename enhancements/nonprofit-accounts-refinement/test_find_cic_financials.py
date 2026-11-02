@@ -651,6 +651,10 @@ def high(found: dict, v: float) -> bool:
     return value(found, TURNOVER) == v and found[TURNOVER]["confidence"] == "high"
 
 
+def review(found: dict, v: float) -> bool:
+    return value(found, TURNOVER) == v and found[TURNOVER]["confidence"] == "review"
+
+
 def test_plain_income_heading_opens_next_table():  # 1
     doc = "#### INCOME\n|DONATIONS|1621.47|\n|INTEREST|1.19|\n|TOTAL|1622.66|\n#### EXPENDITURE\n|RENT|4305.00|\n"
     assert high(extract(doc), 1622.66)  # the total agrees with the sum of the two rows
@@ -683,8 +687,8 @@ def test_total_income_later_on_plain_line():  # 5
 
 
 def test_turnover_in_directors_report_sentence():  # 6; the policy and threshold lines made up
-    assert high(extract("Sales turnover in the year under review was £13,707 being the total income for GST UK's "
-                        "2nd year of trading.\n"), 13707)
+    assert review(extract("Sales turnover in the year under review was £13,707 being the total income for GST UK's "
+                          "2nd year of trading.\n"), 13707)  # high until Round 9d
     for doc in ("The company's turnover is recognised at the fair value of £10,000 receivable.\n",
                 "The company's turnover is below the VAT registration threshold of £85,000.\n"):
         assert TURNOVER not in extract(doc), doc
@@ -692,9 +696,10 @@ def test_turnover_in_directors_report_sentence():  # 6; the policy and threshold
 
 def test_turnover_row_labels():  # 7
     for lab in ("salesrevenue", "salesturnover", "totalturnover", "incomereceivable", "incomereceived",
-                "totalincomereceived", "grossincome", "totalincomingresources", "revenueincome", "tradingincome"):
+                "totalincomereceived", "grossincome", "totalincomingresources", "revenueincome"):
         assert field_label(lab) == TURNOVER, lab
-    for lab in ("incomestatement", "incomeandexpenditureaccount", "incomefunds", "deferredincome", "accruedincome",
+    for lab in ("tradingincome",  # a component since Round 9d
+                "incomestatement", "incomeandexpenditureaccount", "incomefunds", "deferredincome", "accruedincome",
                 "otheroperatingincome", "otherincome", "investmentincome", "interestincome"):
         assert field_label(lab) is None, lab
 
@@ -741,15 +746,15 @@ def test_directors_report_sentence_guards():  # 5; the continuation after "for t
     assert TURNOVER not in extract("£2,250 of this amount was included in the tumover for the year and the balance of "
                                    "£750 is deferred\n")
     assert value(extract("Turnover reached £216k\n"), TURNOVER) == 216000
-    assert high(extract("The company's turnover reached £216k in the year\n"), 216000)
-    assert high(extract("The turnover for the year was £21,848\n"), 21848)
+    assert review(extract("The company's turnover reached £216k in the year\n"), 216000)  # sentences: review (9d)
+    assert review(extract("The turnover for the year was £21,848\n"), 21848)  # the sentence route, not a line label
     # Round 9c: audit-exemption conditions; the bullet real, the rest made up
     assert value(extract("- Having a turnover of £632,000 or less\n"), TURNOVER) != 632000
     assert value(extract("The company qualifies as a small company as its turnover of £1,200,000 does not exceed the "
                          "threshold\n"), TURNOVER) != 1200000
     assert TURNOVER not in extract("The company had a turnover of £632,000 or less\n")  # a limit after the number
     assert TURNOVER not in extract("We note turnover of £5,000 in the year\n")  # bare "of": nothing says it was had
-    assert high(extract("The company had a turnover of £5,000 in the year\n"), 5000)
+    assert review(extract("The company had a turnover of £5,000 in the year\n"), 5000)
 
 
 def test_nil_high_only_on_short_lines():  # 6; the line after "previous year" made up
@@ -783,3 +788,39 @@ def test_statement_name_in_balance_sheet_reserves_opens_no_income_rows():  # 2; 
                                    "|Expenditure|4,000|\n")  # (c): no income rows opened inside the reserves
     assert high(extract("|Income Statement|2023|2022|\n|Grants and Funds|32440|18369|\n|Expenditure|31623|18015|\n"),
                 32440)  # Round 8 rule 2 still holds
+
+
+# ---------- Round 9d: from hand-checking 100 new turnover fills (snippets real, unless marked made up) ----------
+def test_directors_report_sentence_is_review():  # 1
+    assert review(extract("our sales turnover was £5,825\n"), 5825)
+
+
+def test_trading_income_is_a_component_not_turnover():  # 2; the headings made up, the last pair joined into one table
+    rows = "|Trading Income|£85,217||£85,217|£66,726|\n|Total Income|£104,717|£40,219|£144,936|£166,876|\n"
+    assert high(extract("|Receipts||||\n" + rows), 144936)  # the Total Income row itself
+    assert review(extract("|Income||||\n" + rows), 144936)  # a total over one row it does not equal
+    assert TURNOVER not in extract("|TradingIncome|_ 390|\"84 oe|\n")
+    assert value(extract("|TradingIncome|_ 390|\"84 oe|\n|~ Total Income | |ae 1,710|1,410 ||\n"), TURNOVER) == 1710
+
+
+def test_account_code_cell_before_label_cell():  # 3; the Income and Expenditure rows made up
+    assert high(extract("|Income|||\n||3200|Fee Income ASC|30488.99|\n|Expenditure|||\n"), 30488.99)
+
+
+def test_pound_year_cells_are_headings():  # 4; the Income, Grants and Expenditure rows made up
+    assert cell_value("£ 2008") == (None, "") and cell_value("2008") == (None, "")
+    assert TURNOVER not in extract("|Income|||||\n||£|£|£ 2008|£ 2007|\n")
+    assert high(extract("|Income|||||\n||£|£|£ 2008|£ 2007|\n|Grants|||5,000|4,000|\n|Expenditure|||||\n"), 5000)
+
+
+def test_restricted_subtotal_is_never_the_turnover():  # 5; the Income heading and the second table made up
+    found = extract("|Income|||\n|Total Restncted Income|17,285 71|\n|Total Income|31,246 95|\n")
+    assert abs(value(found, TURNOVER) - 31246.95) <= 1  # table cells drop the pence: 31,246
+    assert found[TURNOVER]["confidence"] == "review"  # one category row that does not equal the total
+    assert TURNOVER not in extract("|Income|||\n|Unrestricted income|5,000|\n|Expenditure|4,000|\n")
+
+
+def test_cash_account_with_opening_balance_is_review():  # 6
+    line = "Income £15503.13 Expenditure £13869.34\n"
+    assert high(extract(line), 15503.13)
+    assert review(extract("|OpeningBalance|£9450.06|\n\n" + line), 15503.13)

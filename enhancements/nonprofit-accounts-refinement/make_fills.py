@@ -20,7 +20,7 @@ PDF_ROUTE = "pdf_extraction"
 CONTEXT = ["file_path", "run_code", "source_file"]  # product context carried into the fills, where present
 TURNOVER = "turnover_gross_operating_revenue"
 TURNOVER_WORDS = ("turnover", "tumover", "turmover", "tarnover", "turriover", "tumnover", "urnover",
-                  "revenue", "tradingincome", "incomereceivable")
+                  "revenue", "incomereceivable")
 BARE_INCOME = {"income", "incomes", "grossincome", "incomereceived", "incomeandgrants"}
 SENTENCE = re.compile(r"for the (?:year|period)|in the year|under review", re.I)
 
@@ -30,6 +30,8 @@ def label_kind(raw: str) -> str:
     raw = raw.lstrip()
     table = raw.startswith("|")
     label = re.sub(r"[^a-z]", "", (raw.split("|")[1] if table else raw[:60]).lower())
+    if "tradingincome" in label and "totalincome" not in label:  # a component since Round 9d
+        return "component"
     if any(w in label for w in TURNOVER_WORDS) or "sales" in label.replace("salesandadministrative", ""):
         return "turnover"
     if "totalincome" in label or "incomingresources" in label or label in BARE_INCOME:

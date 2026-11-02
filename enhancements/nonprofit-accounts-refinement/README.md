@@ -256,13 +256,44 @@ the match (`... its turnover of £1,200,000 does not exceed the threshold`); and
 (-, •, *, (a), a), i.) then having / has / with and the turnover word (the s.477 / s.382 conditions) gives no
 sentence turnover.
 
-## Fills (v1)
+Round 9d (from a hand check of 100 new turnover fills). (1) A directors'-report sentence (Round 8 rule 6) is now
+always `review`: it was right only 60% of the time (`our sales turnover was £5,825` where most revenue was agency
+commission; report figures that disagree with the audited accounts). The value is still recorded. (2) Trading
+income is a component, not turnover: `tradingincome` is no longer a turnover table label (Round 8 rule 7), so
+`|Trading Income|£85,217||£85,217|£66,726|` joins the income rows and the later `|Total Income|...|£144,936|` row
+gives 144,936. (3) An unlabelled row whose second cell is a bare number (an account code) and a later cell a word
+label (4+ letters, not Note / Notes) takes that later cell as its label and only the cells after it as values
+(`||3200|Fee Income ASC|30488.99|` = 30,488.99, not 3,200 as a section total). (4) A cell that is only a year,
+with or without a £ before it (`£ 2008`), is a column heading, never a value, so `||£|£|£ 2008|£ 2007|` is a
+year-heading row. (5) A label containing restricted, unrestricted, designated or endowment (and the OCR spelling
+`restncted`) is never the turnover: not a section total, not a merged label, not a sole income row; it stays a
+component row (`|Total Restncted Income|17,285 71|` then `|Total Income|31,246 95|` gives the Total Income row,
+`review` since one component does not equal it). Table cells still drop pence after a space (31,246). Direct
+table labels needed no change, as none of the turnover labels can contain these words. (6) A bare plain-line
+`Income ... Expenditure` turnover (Round 7c rule 1) is `review` when the document has an opening balance, opening
+bank balance, (balance) brought forward or balance at start anywhere (letters only, so across lines and cells
+too): a cash account (`Income £15503.13 Expenditure £13869.34` beside `|OpeningBalance|£9450.06|`).
+
+## Fills (v2, 2026-11-02)
 
 Owner decision: our values only fill blanks in the existing product, never replace a product
 value. A fill is a study-set row on the PDF route (`source_dataset == pdf_extraction`) whose product
 value is blank, where our value is present with confidence `high`. All splits are used (the split
 is only an evaluation device). `make_fills.py` stops if the extraction has duplicate company-years
 or lacks any study-set row.
+
+Results. `proposed_fills.csv` holds 64,690 fills on the PDF route: turnover 10,890, current assets
+41,643, creditors 2,553, net current assets 1,221, employees 8,383. Turnover coverage on PDF-route
+rows goes from 29.5% to 37.2% (v1: 36.0%, from 9,088 turnover fills). Turnover fills by
+`label_kind`: income_total 5,218, turnover 3,661, section_total 1,219, component 607, plain_line
+174, sentence 11. On the dev split after Round 9d, turnover is exact against XBRL truth 99.57% of
+the time (`high` 99.84%); the test split, scored once, gives 99.38% (`high` 99.77%). The other
+fields are unchanged from v1. A hand check (2026-11-02) of 100 turnover fills new since v1,
+stratified by `label_kind` and re-scored after Round 9d: 82 of the 87 still rated `high` are right
+(94%); income_total 19/20, section_total 20/20, plain_line 13/13, turnover 13/14, sentence 6/6, component 11/14.
+Component fills (a sole income line taken as the total) are the weakest kind: in the wrong cases
+the statement printed a larger total that OCR had displaced or merged. Users who want only
+Turnover-labelled figures can filter on `label_kind`.
 
     uv run --with-requirements ../../requirements.txt python make_fills.py
     uv run --with-requirements ../../test-requirements.txt pytest test_make_fills.py
@@ -278,13 +309,13 @@ is read from `raw`: for a table row (`|label|...|`) the label cell, for a plain 
 characters, squashed to lowercase letters. The first that applies:
 
 - `turnover`: a Turnover spelling (turnover, tumover, turmover, tarnover, turriover, tumnover,
-  urnover), revenue, sales (not "sales and administrative"), trading income or income receivable.
+  urnover), revenue, sales (not "sales and administrative") or income receivable.
 - `income_total`: total income, (total) incoming resources, or a bare income label (income,
   incomes, gross income, income received, income and grants).
 - `section_total`: a table row with no label or labelled just Total(s): the total row of an income
   section.
-- `component`: any other table row (grants, donations, fees...): a sole income line taken as the
-  total.
+- `component`: trading income (not total income; a component since Round 9d), or any other table row
+  (grants, donations, fees...): a sole income line taken as the total.
 - `sentence`: a plain line saying "for the year", "for the period", "in the year" or "under
   review".
 - `plain_line`: any other plain line.
