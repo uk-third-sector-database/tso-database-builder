@@ -35,6 +35,8 @@ EMP_WINDOW = 15  # lines after an employees heading in which a staff breakdown's
 FOLLOWS_WINDOW = 6  # lines after an employees label without a number in which a bare count is read
 PROGRESS_EVERY = 10_000
 SEED = 42
+TO_WINDOW = 3  # lines after a plain "Turnover" heading line in which its value line is read
+RUNON_CELL = 120  # a table label cell longer than this is a whole statement run into one cell: read as a plain line
 
 # ---------- text preparation ----------
 PICTURE = re.compile(r"<!--\s*(?:Start|End) of picture text\s*-->|<br\s*/?>", re.I)
@@ -67,7 +69,9 @@ MONTH_WORD = re.compile(r"\b" + MONTH, re.I)
 MONTH_AFTER = re.compile(r"\s*(?:st|nd|rd|th)?\s*" + MONTH, re.I)  # "31 March": the 31 is a day
 MONTH_BEFORE = re.compile(MONTH + r"\.?\s*$", re.I)
 TOKEN = re.compile(r"\(?\s*-?\d(?:[\d,.]*\d)?\s*\)?")  # "( 6,848 )", "9,249)", "-81", "2989.49"
-MERGED_YEAR = re.compile(r"\s*(19[89]\d|20[0-3]\d)(?:\s*£\s*|\s+)(?=[(\d-])")  # "2021 £ 2,306"
+PENCE = re.compile(r" (\d\d)(?![\d,%/])(?!" + MONTH_AFTER.pattern + ")", re.I)  # "4919 89": pence after one space
+# "2021 £ 2,306", "2013 & 347,795", ". 2023 £ 53,740" (OCR marks before the year; not £, so "£ 2000 50" keeps its 2000)
+MERGED_YEAR = re.compile(r"[^A-Za-z0-9(£-]*(19[89]\d|20[0-3]\d)(?:\s*[£&€e]\s*|\s+)(?=[(\d-])")
 NIL_CELL = re.compile(r"[£\s]*(?:[-–—_=~]+|nil|none)[\s.]*", re.I)
 O_ZERO = re.compile(r"[£\s]*[Oo0]+[\s.]*")  # "O", "OO": letter O read for zero
 JUNK_O = re.compile(r"[£\s]*[Oo]+[\s.]*")  # letter-only O cell: a nil reading, or noise before two numbers
@@ -87,18 +91,37 @@ SPACED_000 = re.compile(r"£\s+000(?![\d,.])")  # "£ 000": a heading only besid
 DOC_THOUSANDS = re.compile(r"nearest\s*£\s*['’]?\s*000|nearest\s+thousand"
                            r"|(?:presented|stated|expressed|shown)\s+in\s+(?:£\s*['’]?\s*000|thousands)", re.I)
 YEAR_HEAD = re.compile(r"\s*(?:19[89]\d|20[0-3]\d)\s*(?:£\s*['’]?\s*(?:000|k)?|no\.?)\s*", re.I)  # "2018 £", "2020 No."
+HEAD_VALUE = re.compile(r"£\s*(\(?\d[\d,. ]*\)?)[\s.]*$")  # "Year to 31 Oct 19 £ 395,398": a heading cell ending in its value
+# "Turnover/income - 413", "Turnover co . . - 904": this year a dash (after marks or up to 3 junk letters), then last year's
+DASH_NIL = re.compile(r"[\s:;.,_£]*(?:[a-z]{1,3}[\s:;.,_£]*)?[-–—]\s+\(?\d", re.I)
+MONEY_SHAPED = r"\(?\d{1,3}(?:,\d{3})+(?:\.\d\d)?\)?|\(?\d{3,}(?:\.\d\d)?\)?"  # "98,854", "(1,234)", "25539.23"
+NUMBER_LINE = re.compile(r"#*\s*£?\s*(" + MONEY_SHAPED + r")(?:\s+£?\s*(?:" + MONEY_SHAPED + r"))?\s*")  # "98,854 79,898"
 TO_STOP = re.compile(r"cost|expens|expenditure|charge|payment|wage|salar|depreciation|purchase|overhead|feespaid"
                      r"|feepaid|interestpayable|tax|gross|profit|loss|surplus|deficit")  # rows ending the income rows
-#                                                                    under a "Turnover" heading (squashed label, anywhere)
+#                    under a "Turnover" heading (squashed label, anywhere); a label starting "Receipts" ends them too
+CASH_BALANCE = re.compile(r"bankbalance|broughtforward|cashatbank|openingbalance|balanceatstart")  # a balance row
+#                    among those income rows: skipped, the rows go on (Round 7d)
+EXPENDITURE_WORD = re.compile(r"expenditure|expenses|costs|outgoings")  # beside a bare "Income" figure (Round 7c)
+NARRATIVE_LETTERS = 40  # more letters than this after a plain-line turnover, before any digit: a report sentence
+FUND_LETTERS = 2  # letters allowed between fund-column numbers on a plain line
 
 
 def heading_only(cells: list[str], start: int) -> bool:
     """Value cells all blank, £, notes, or year / date headings: a section heading row, not a row
-    with a blank, nil or note-only value."""
-    return all(not c.strip() or re.fullmatch(r"[\s£]*", c) or YEAR_HEAD.fullmatch(c) or PERIOD_CELL.search(c)
-               or squash(c) in ("note", "notes") for c in cells[start:])
+    with a blank, nil or note-only value. A heading cell ending in its value ("Year to 31 May 21 £
+    12,088") is a value."""
+    return all(not c.strip() or re.fullmatch(r"[\s£]*", c) or YEAR_HEAD.fullmatch(c)
+               or (PERIOD_CELL.search(c) and not cell_value(c)[1]) or squash(c) in ("note", "notes")
+               for c in cells[start:])
 PERIOD_CELL = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
                          r"|year\s*ended|period\s*ended|year\s*to\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b", re.I)
+
+
+def heading_value(s: str) -> str | None:
+    """The money-shaped number after a trailing £ in a year or period heading cell ("Period from 1 Aug 15
+    to 31 Mar 16 £ 268,434"), else None."""
+    m = HEAD_VALUE.search(s)
+    return m.group(1) if m and BIG.search(m.group(1)) else None
 
 
 def to_number(tok: str, money: bool = True) -> float | None:
@@ -118,9 +141,9 @@ def to_number(tok: str, money: bool = True) -> float | None:
 
 
 def clean_cell(cell: str) -> str:
-    """Drop a merged year heading ("2021 £ 2,306") and a note number before the value ("7 (5,590)"),
-    read § or $ before a digit as 5, l/I between digits and ] after digits as 1, and join
-    space-separated thousands ("71 761")."""
+    """Drop a merged year heading ("2021 £ 2,306", ". 2023 £ 53,740") and a note number before the value
+    ("7 (5,590)"), read § or $ before a digit as 5, l/I between digits and ] after digits as 1, and
+    join space-separated thousands ("71 761")."""
     s = FIVE.sub("5", THOUSANDS.sub(" ", cell).strip())
     m = MERGED_YEAR.match(s)
     if m:
@@ -136,11 +159,15 @@ def clean_cell(cell: str) -> str:
 
 def cell_value(cell: str, money: bool = True) -> tuple[float | None, str]:
     """(value, status) of a table cell; status parsed, nil, or "" for no value. Stray OCR marks
-    around digits are ignored."""
+    around digits are ignored. A year, date or period heading ending in £ and a money-shaped number
+    gives that number."""
     if YEAR_HEAD.fullmatch(cell):  # a column heading, never a value
         return None, ""
     s = clean_cell(cell)
-    if not s or PERIOD_CELL.search(s):  # "Year Ended 31 March2018", "31/03/2019": a heading, not a value
+    t = heading_value(s) if PERIOD_CELL.search(s) or DATE.search(s) else None
+    if t is not None:  # "Year to 31 Oct 19 £ 395,398", "31.05.14 £ 162,067": this year's value after its heading
+        s = t
+    elif not s or PERIOD_CELL.search(s):  # "Year Ended 31 March2018", "31/03/2019": a heading, not a value
         return None, ""
     if NIL_CELL.fullmatch(s) or O_ZERO.fullmatch(s):
         return 0.0, "nil"
@@ -184,6 +211,8 @@ def header_years(cells: list[str], start: int) -> list[tuple[int, int]] | None:
         c = SPACED_000.sub("", THOUSANDS.sub("", cells[i]))  # "2025 £000" is a 2025 heading
         if not re.search(r"\d", c):
             continue
+        if heading_value(c):  # "Year Ended 30/06/16 £ 133,123": a value row, not a heading
+            return None
         y = cell_year(c)
         if y is None:
             if MONTH_WORD.search(c) and "," not in c:  # "31 October" above "2024"
@@ -205,13 +234,21 @@ def merged_years(cells: list[str], start: int) -> list[tuple[int, int]] | None:
     return out or None
 
 
-def scan(seg: str, money: bool, max_letters: int | None) -> tuple[float, str] | None:
+def scan(seg: str, money: bool, max_letters: int | None) -> tuple[float, str, str, int, int] | None:
     """First usable number in the text after a label: skips years, dates, percentages, note
-    references and (for counts) £ amounts; gives up once more than max_letters letters pass."""
+    references, numbers joined to a letter on either side ("1s", OCR for "is"; "A788", OCR for 1788)
+    and (for counts) £ amounts; gives up once more than max_letters letters pass. Money: a dash then a
+    number ("Turnover - 413") is this year's nil, and two digits after one space are pence ("4919 89").
+    Returns (value, status, the number as written ("" for a dash or nil word), letters passed before it,
+    position in seg just after it)."""
+    d = DASH_NIL.match(seg) if money else None
+    if d:
+        return 0.0, "nil", "", sum(ch.isalpha() for ch in d.group()), d.end()
     first = TOKEN.search(seg)
     head = seg[:first.start()] if first else seg
-    if NIL_WORD.match(seg) or (not money and re.search(r"\b(?:nil|none|zero)\b", head, re.I)):
-        return 0.0, "nil"  # "... was NIL"
+    nil = NIL_WORD.match(seg)
+    if nil or (not money and re.search(r"\b(?:nil|none|zero)\b", head, re.I)):
+        return 0.0, "nil", "", 0, nil.end() if nil else 0  # "... was NIL"
     letters, pos = 0, 0
     for m in TOKEN.finditer(seg):
         letters += sum(ch.isalpha() for ch in seg[pos:m.start()])
@@ -222,8 +259,9 @@ def scan(seg: str, money: bool, max_letters: int | None) -> tuple[float, str] | 
         core = tok.strip("() ").lstrip("-")
         before = seg[max(0, m.start() - 12):m.start()].lower()
         after = seg[m.end():m.end() + 12]
+        start, end = m.start() + len(tok) - len(tok.lstrip()), m.start() + len(tok.rstrip())  # the number, no spaces
         if (after[:1] in ("%", "/") or MONTH_AFTER.match(after) or MONTH_BEFORE.search(before)
-                or "note" in before[-6:]):
+                or "note" in before[-6:] or seg[end:][:1].isalpha() or (start and seg[start - 1].isalpha())):
             continue
         if YEAR.fullmatch(core) and not before.rstrip().endswith("£"):
             continue
@@ -232,15 +270,26 @@ def scan(seg: str, money: bool, max_letters: int | None) -> tuple[float, str] | 
         if money and NOTE_REF.fullmatch(core) and "(" not in tok and TOKEN.search(seg, pos):
             continue
         v = to_number(tok, money)
-        if v is not None:
-            return v, "nil" if v == 0 else "parsed"
+        if v is None:
+            continue
+        p = PENCE.match(seg, end) if money and not re.search(r"[.)]", tok) else None
+        if p:  # "21,818 53" = 21,818.53; not "643 291" or "12,345 67,890"
+            v, tok = to_number(tok.strip() + "." + p.group(1)) or v, tok.rstrip() + p.group()
+        return v, "nil" if v == 0 else "parsed", tok, letters, p.end() if p else end
     return None
 
 
 # ---------- labels ----------
 NOTES_AFFIX = re.compile(r"^notes?|notes?$")
+# "Turnover" and its OCR spellings (squashed): tumover, turmover, tarnover, turriover, tumnover, urnover (T lost)
+TURNOVER_WORD = r"(?:t(?:u(?:rn|m|rm|rri|mn)|arn)over|urnover)"
+TURNOVER_RE = re.compile(TURNOVER_WORD)  # the word alone ("##### Turnover"), or at the start of two merged labels
+TO_INCOME = re.compile(TURNOVER_WORD + r"|revenue|sales|income|fees|grant|donat|subscription|contract|service"
+                       r"|trading|funding|commission")  # an income row's label under a "Turnover" heading
 ROW_LABELS = {  # fullmatch on the squashed table label
-    TURNOVER: re.compile(r"(?:total)?(?:turnover|revenue|sales|income)(?:total)?"),
+    TURNOVER: re.compile(r"(?:total)?(?:" + TURNOVER_WORD + r"(?:revenue|sales|income|[a-z]{0,2})"  # "Turnover an"
+                         r"|revenue|sales|income|salesincome|feesreceived|incomingresources|grossincome"
+                         r"|incomeandgrants)(?:total)?"),
     CA: re.compile(r"(?:total)?currentassets?(?:total)?"),
     CR: re.compile(r"(?:creditors?|amounts?|falling)[a-z]{0,30}?w[il]th[il]n(?:one)?years?[a-z]{0,6}"
                    r"|creditors?[a-z]{0,20}?lessthan(?:one)?years?[a-z]{0,6}"  # "CREDITORS LESS THAN 1 YEAR"
@@ -248,12 +297,19 @@ ROW_LABELS = {  # fullmatch on the squashed table label
     NCA: re.compile(r"(?:total)?netcurrent(?:assets?|liabilit(?:y|ies))+[a-z]{0,6}"),
 }
 TEXT_LABELS = {  # search in a squashed plain line (flattened statements)
-    TURNOVER: re.compile(r"^(?:total)?(?:turnover|revenue|sales|income)"),  # line start only, not prose
+    TURNOVER: re.compile(r"^(?:notes?|ye|yearended|yearto|periodended|asat)?"  # line start or heading words
+                         r"(?P<lab>(?:total)?(?:" + TURNOVER_WORD  # not policy lines ("Turnover is recognised")
+                         + r"(?!isrecogn|ismeasured|isstated|isderived|represents|comprises|arises|policy)"
+                         r"(?:revenue|sales|income)?|revenue(?!account|reserve|rights|recogn|policy|support)"
+                         r"|salesincome|sales|feesreceived|incomingresources|grossincome|incomeandgrants"
+                         r"|income(?!funds?|tax|statement|from|andexpenditure|expenditure(?:account|reserve))))"),
     CA: re.compile(r"(?<!net)(?:total)?currentassets"),
     CR: re.compile(r"creditors?[a-z]{0,25}?w[il]th[il]n(?:one)?years?|creditors?[a-z]{0,20}?lessthan(?:one)?years?"
                    r"|(?<!net)(?<!less)currentliabilities"),
     NCA: re.compile(r"netcurrent(?:assets|liabilities)(?:assets|liabilities)?"),
 }
+TEXT_HIGH = re.compile(r"(?:total)?(?:" + TURNOVER_WORD + r"|income|revenue)|sales(?:income)?"
+                       r"|totalincomingresources")  # plain-line turnover labels that can be high (rule J)
 TEXT_MAX_LETTERS = 8  # letters allowed between a label and its number on a plain line
 EMP_STEM = r"(?:(?<!un)(?:em|ern|en)ploy[a-z]{0,4})"  # employees, employed, OCR "employces", "ernployees"
 EMP_LABEL = re.compile(r"(?:average|avg)[a-z]{0,12}?numberof[a-z]{0,8}?(?:" + EMP_STEM + r"|staff|persons)"
@@ -311,6 +367,21 @@ def field_label(lab: str) -> str | None:
     return next((f for f, p in ROW_LABELS.items() if p.fullmatch(lab)), None)
 
 
+def merged_turnover(lab: str, cells: list[str], start: int, v: float) -> bool:
+    """Two labels merged into one cell with both values in one cell ("|Turnover Cost of sales|57745 (9576)|"):
+    the label starts with Turnover and this year's cell (the one whose first number is v) holds two or
+    more numbers. The first is the turnover; a year at the start of the cell ("2013 £ 347,795") is not a number."""
+    if not TURNOVER_RE.match(lab):
+        return False
+    for c in cells[start:]:
+        toks = TOKEN.findall(clean_cell(c))
+        if toks and YEAR.fullmatch(toks[0].strip("() ")):
+            toks = toks[1:]
+        if len(toks) >= 2 and to_number(toks[0]) == v:
+            return True
+    return False
+
+
 # ---------- table rows ----------
 def new_table() -> dict:
     return {"notes": None, "notes_ncells": 0, "years": [], "prior_first": False, "ncells": 0, "rows": [],
@@ -334,7 +405,8 @@ def row_value(cells: list[str], start: int, table: dict, money: bool = True,
 
     This year is the first number after the label and notes (the last when the year heading runs
     prior year first). Without a notes heading, a bare 1-40 right after the label followed by a
-    money-shaped number is a note reference. A junk nil marker ("_") before two numbers is noise.
+    money-shaped number is a note reference. A junk nil marker ("_") before two numbers is noise, and
+    so is a letter-O cell just before a cell holding two numbers ("|o|55,199 2957|").
     On template current-assets / net-current-assets rows (glue_row: these carry no notes) a single
     digit in the notes position is the value's split leading digit ("2|0,140" = 20,140); the
     unglued reading is kept as the alternative. Elsewhere the notes cell is a real note.
@@ -359,6 +431,9 @@ def row_value(cells: list[str], start: int, table: dict, money: bool = True,
         split_i = nums.pop(0)[0]
     if (not table["prior_first"] and len(nums) >= 3 and nums[0][2] == "nil"
             and (NIL_CELL.fullmatch(cells[nums[0][0]].strip()) or JUNK_O.fullmatch(cells[nums[0][0]]))):
+        nums.pop(0)
+    elif (len(nums) >= 2 and JUNK_O.fullmatch(cells[nums[0][0]]) and nums[1][0] == nums[0][0] + 1
+          and len(TOKEN.findall(clean_cell(cells[nums[1][0]]))) >= 2):  # "|B|o|55,199 2957|": the o is noise
         nums.pop(0)
     if money and not table["prior_first"] and len(nums) >= 3:  # fund columns: the first k add up to the next
         for k in range(2, len(nums)):
@@ -534,9 +609,13 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
         flush_count_lines(ctx)
     cells = (s[1:-1] if s.endswith("|") and len(s) > 1 else s[1:]).split("|")
     li = label_index(cells)
+    if len(cells[li]) > RUNON_CELL:  # a whole statement in the label cell ("... TURNOVER . . 181,38] 54,568 Cost of ...")
+        text_line(BRACKET_ONE.sub("1", cells[li]).strip(), ctx)
+        return
     m = TRAILING_O.search(cells[li])
     if m and field_label(NOTES_AFFIX.sub("", squash(cells[li][:m.start()]))):  # "Total currentassets: O|O|"
-        cells = cells[:li] + [cells[li][:m.start()], m.group(1)] + cells[li + 1:]
+        nil = [] if re.search(r"\d", "".join(cells[li + 1:])) else [m.group(1)]  # "|Turnover a OO|363.64|": noise
+        cells = cells[:li] + [cells[li][:m.start()]] + nil + cells[li + 1:]
     m = LABEL_NUMBER.search(cells[li])
     if m and BIG.search(m.group(1)) and not YEAR.fullmatch(m.group(1).strip("()")) and not DATE.search(m.group(1)):
         head = squash(cells[li][:m.start()])
@@ -566,12 +645,20 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
         table["rows"].append(("hdr", None, s))
         if EMP_LABEL.search(label):
             start_emp_section(table, ctx)
+        elif field_label(lab) == TURNOVER and wanted(ctx, TURNOVER):  # "|TURNOVER|Note|2015 £|2014 £|":
+            table["to_section"] = []  # its value is on the rows below
         return
     merged = merged_years(cells, start)
     if merged:
         set_years(table, merged, len(cells), ctx["year"])
+    digit_cells = [(i, c) for i, c in enumerate(cells[start:], start) if re.search(r"\d", c)]
+    head_years = [(i, y) for i, c in digit_cells if HEAD_VALUE.search(c) and (y := cell_year(c))]
+    if digit_cells and len(head_years) == len(digit_cells):  # "|Income|Year to 30 June 2016 £ 5686.41|30 June 2017 £ ...|"
+        set_years(table, head_years, len(cells), ctx["year"])
     field = field_label(lab)
     val = row_value(cells, start, table, glue_row=ctx["template"] and field in (CA, NCA))
+    if field is None and val is not None and merged_turnover(lab, cells, start, val[0]):
+        field = TURNOVER  # "|Turnover Cost of sales|57745 (9576)|": the first number
     raw = s
     if table.get("thousands") or (ctx["doc_thousands"] and not table.get("pounds")):  # accounts in £'000
         raw = s + " [x1000]"
@@ -597,7 +684,10 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
     if sec is not None:
         if TURNOVER in ctx["found"]:
             table["to_section"] = None
-        elif TO_STOP.search(lab) or field in BALANCE:
+        elif CASH_BALANCE.search(lab):  # "Opening Balance" between income rows: not income, not their end
+            return
+        elif (TO_STOP.search(lab) or lab.endswith("ofsales") or field in BALANCE  # "ostofsales": C lost
+              or lab.startswith(("receipts", "totalreceipts")) or lab == "receipt"):  # a cash statement, not "Gate receipts"
             finish_turnover(table, ctx)
         elif val is not None:
             if lab == "" or lab.startswith("total"):
@@ -606,7 +696,7 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
                 take(ctx, TURNOVER, v, st, raw, conf if len(sec) >= 2 else "high")
                 table["to_section"] = None
             else:
-                sec.append((val[0], val[1], raw))
+                sec.append((val[0], val[1], raw, lab))
             return
     elif field == TURNOVER and val is None and wanted(ctx, TURNOVER) and heading_only(cells, start):
         table["to_section"] = []  # not "|Income|1||0|": a note number and a blank this-year cell
@@ -632,21 +722,40 @@ def table_row(s: str, table: dict, ctx: dict) -> None:
 
 def finish_turnover(table: dict, ctx: dict) -> None:
     """End of the income rows under a "Turnover" heading with no total row: one row is the
-    turnover (high); several are summed (review)."""
+    turnover (high when its label is blank, a total or an income word, else review); several are
+    summed (review)."""
     sec, table["to_section"] = table.get("to_section"), None
     if not sec or TURNOVER in ctx["found"]:
         return
     if len(sec) == 1:
-        take(ctx, TURNOVER, sec[0][0], sec[0][1], sec[0][2], "high")
+        lab = sec[0][3]
+        income = not lab or lab.startswith("total") or TO_INCOME.search(lab)
+        take(ctx, TURNOVER, sec[0][0], sec[0][1], sec[0][2], "high" if income else "review")
     else:
         v = sum(r[0] for r in sec)
         take(ctx, TURNOVER, v, "nil" if v == 0 else "parsed", sec[0][2])
 
 
 # ---------- plain lines ----------
+def in_thousands(ctx: dict, v: float, s: str) -> tuple[float, str]:
+    """A plain-line money value and its raw line, scaled by 1000 and tagged when the document says its
+    figures are in £'000 (as table rows are)."""
+    if not ctx["doc_thousands"]:
+        return v, s
+    return v * 1000, s.strip()[:RAW_LEN - 8] + " [x1000]"
+
+
 def text_line(s: str, ctx: dict) -> None:
     low = s.lower()
     found = ctx["found"]
+    if ctx["to_next"]:  # the first line after a plain "Turnover" heading: only one or two money-shaped numbers
+        ctx["to_next"] = 0
+        m = NUMBER_LINE.fullmatch(s)
+        v = to_number(m.group(1)) if m and not YEAR.search(s) and wanted(ctx, TURNOVER) else None
+        if v is not None:
+            v, raw = in_thousands(ctx, v, s)
+            take(ctx, TURNOVER, v, "parsed", raw, "high")
+            return
     r = lookahead_count(s) if EMPLOYEES not in found and ctx["follows"] > 0 else None
     if r:
         v, is_total = r
@@ -659,6 +768,8 @@ def text_line(s: str, ctx: dict) -> None:
     if ctx["emp_lines"]:
         flush_count_lines(ctx)
     if not re.search(r"\d|nil|none", low):
+        if wanted(ctx, TURNOVER) and TURNOVER_RE.fullmatch(squash(s)):  # "##### Turnover": value on a later line
+            ctx["to_next"] = TO_WINDOW
         if EMPLOYEES not in found:
             if NO_EMP.search(s):
                 take(ctx, EMPLOYEES, 0.0, "nil", s)
@@ -693,13 +804,30 @@ def text_line(s: str, ctx: dict) -> None:
         r = scan(s[end:end + 80], money=True, max_letters=TEXT_MAX_LETTERS)
         if r is None:
             continue
-        v, status = r
+        v, status, tok, letters, pos = r
+        pos += end  # in s, just after this year's number
+        if tok:  # fund columns: "TOTAL INCOME £10,588 46 £15,171 00 £25,769 46" = unrestricted, restricted, total
+            r2 = scan(s[pos:], money=True, max_letters=FUND_LETTERS)
+            r3 = scan(s[pos + r2[4]:], money=True, max_letters=FUND_LETTERS) if r2 else None
+            if r2 and r3 and near(v + r2[0], r3[0]):
+                v, status, pos = r3[0], r3[1], pos + r2[4] + r3[4]
         if f == CR:
             v = abs(v)
             ctx["ca_closed"] = True
         if f == NCA and liabilities_only(m.group()) and v > 0:
             v = -v
-        take(ctx, f, v, status, s)
+        v, raw = in_thousands(ctx, v, s)
+        # high: a plain income label (Turnover, Income, Sales, ...), then a money-shaped number with only
+        # punctuation, £ or spaces between ("Income of £3,358" is review), or a dash / nil word at most
+        # two junk letters on ("Turnover co . . - 904"). Bare "Income" also needs an expenditure word after
+        # the number ("Income £699 Expenses £375"); a report sentence after the number makes it review.
+        tight = f == TURNOVER and TEXT_HIGH.fullmatch(m.group("lab")) and (
+            letters <= 2 if not tok else letters == 0 and BIG.search(tok))
+        if tight and m.group("lab") == "income" and not EXPENDITURE_WORD.search(low[pos:]):
+            tight = False
+        if tight and sum(ch.isalpha() for ch in re.split(r"\d", s[pos:], maxsplit=1)[0]) > NARRATIVE_LETTERS:
+            tight = False
+        take(ctx, f, v, status, raw, "high" if tight else "review")
 
 
 # ---------- accounting identity ----------
@@ -795,7 +923,7 @@ def reconcile(found: dict, template: bool = False, block=None, cr_block=None) ->
 def extract(text: str, year_end: str = "") -> dict[str, dict]:
     """field -> {value, status, confidence, raw} for the fields found in one document."""
     ctx: dict = {"found": {}, "pending": 0, "follows": 0, "ca_closed": False, "ca_block": None,
-                 "cr_block": None, "emp_lines": [], "doc_thousands": bool(DOC_THOUSANDS.search(text)),
+                 "cr_block": None, "emp_lines": [], "to_next": 0, "doc_thousands": bool(DOC_THOUSANDS.search(text)),
                  "year": int(year_end[:4]) if year_end[:4].isdigit() else None,
                  "template": layout_of(text) == "online_template"}
     table = None
@@ -805,6 +933,7 @@ def extract(text: str, year_end: str = "") -> dict[str, dict]:
         if s:  # blank lines do not use up the employees look-ahead
             ctx["follows"] = max(0, ctx["follows"] - 1)
         if s.startswith("|"):
+            ctx["to_next"] = 0  # a table ends a plain "Turnover" heading's look-ahead
             if SEPARATOR.fullmatch(s):
                 continue
             table = table or new_table()
@@ -815,6 +944,8 @@ def extract(text: str, year_end: str = "") -> dict[str, dict]:
             table = None
             if s:
                 text_line(s, ctx)
+            else:
+                ctx["to_next"] = max(0, ctx["to_next"] - 1)
     if table is not None:
         end_table(table, ctx)
     flush_count_lines(ctx)

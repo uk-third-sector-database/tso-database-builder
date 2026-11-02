@@ -106,6 +106,63 @@ label with no number, the next six non-blank lines may give the count, but only 
 a short label and count (`Employees 2`, `Total 1 1`) or a table row; never a bare number or page
 number.
 
+Round 7 (turnover coverage). (A) OCR spellings of Turnover count as Turnover (`Tumover`,
+`Turmover`, `Tarnover`, `Turriover`, `Tumnover`, `urnover`), and a table label may carry up to two
+stray letters (`Turnover an`) but not a longer word (`Turnover analysis`). (B) Turnover/revenue,
+Turnover sales, Turnover/income, sales income, fees received, (total) incoming resources, gross
+income, income and grants and total revenue are turnover labels; a plain line starting "Income
+from", "Income funds", "Income tax", "Income statement" or "Income and expenditure" is not. No
+receipts, grants or donations labels. (C) A table label that starts with Turnover merged with the next
+label, with both values in this year's cell (`|Turnover Cost of sales|57745 (9576)|`), gives the
+first number (`high`). (D) A cell holding a year, date or period heading that ends in £ and a
+money-shaped number (`Year to 31 Oct 19 £ 395,398`) gives that number, for every field. (E) A
+year-heading row labelled Turnover opens the income rows below it, so a single row under it is the
+turnover (`high`). (F) A plain line that is only the word Turnover, followed within three lines by
+a line of only one or two money-shaped numbers, gives the first number (`high`); any other line in
+between cancels it. (G) On a plain line the turnover label may follow the heading words Notes, YE,
+Year ended, Year to, Period ended or As at, nothing else. (H) A dash then a number straight after a
+plain-line label (`Turnover/income - 413`) is this year's nil. (I) A number joined to a letter
+(`1s`, OCR for "is") is not a value. (J) A plain-line turnover is `high` when the label is the word
+Turnover alone, the number is money-shaped and at most two letters lie between them; otherwise
+`review`. Small or negative turnover is still `review`. (K) A zero total over zero category rows
+counts as matching, so it is `high` (the 1-unit tolerance already did this; no code change).
+
+Round 7b (turnover fixes from real misses). (1) OCR marks before a merged year heading in a cell
+are ignored (`. 2023 £ 53,740` = 53,740; `. 2020 £ -` = nil), but not a £ (`£ 2000 50` keeps its
+2000). (2) A number with a letter glued to its front is not a value (`A788`, OCR for 1788). (3) A
+plain-line dash nil may follow dots, commas, semicolons, underscores or up to three junk letters
+(`Turnover co . . - 904` = nil). (4) A letter-O cell just before a cell holding two numbers is
+noise (`|o|55,199 2957|` = 55,199). (5) A table label cell over 120 characters is a whole
+statement run into one cell and is read as a plain line (`181,38]` read as 181,381). (6)
+Plain-line `Revenue` followed by account, reserve, rights, recognition, policy or support, and
+Turnover followed by "is recognised / measured / stated / derived", represents, comprises, arises
+or policy, are not turnover labels. (7) On plain lines two digits after one space are pence
+(`Total Income 21,818 53` = 21,818.53), unless a digit, comma, % or / or a month follows. (8)-(9)
+Rule J now covers Turnover, (total) income, (total) revenue, sales, sales income and total incoming
+resources: `high` when only punctuation, £ or spaces lie between label and a money-shaped number
+(so `Income of £3,358` and also `Turnover an 12,345` are `review`), or when this year is a dash or
+nil word at most two junk letters on.
+
+Round 7c (fixes from validating the 7b plain-line promotions: 8 wrong `high` turnovers in 51). (1)
+A bare plain-line `Income` (no "total") is `high` only when an expenditure word (expenditure,
+expenses, costs, outgoings) follows the number on the same line (`Income £699 Expenses £375 Total
+Profit £324`); otherwise `review` (`Income 1,345 00 5000` was a component line). Total income,
+total revenue, total incoming resources, turnover, revenue and sales keep the 7b rule. (2) A
+plain-line turnover is `review` when more than 40 letters follow the number before the next digit
+(a directors'-report sentence: `Total Income . £190,883 | We have continued ...`). (3) When the
+document says its figures are in £'000, plain-line money values are scaled by 1000 and their raw
+tagged ` [x1000]`, as table rows already were. (4) Fund columns on a plain line: when the next two
+numbers follow this year's with at most two letters between, and the first two add up to the
+third within 1% (as for table totals), the third is the value (`TOTAL INCOME £10,588 46 £15,171
+00 £25,769 46` = 25,769.46; the OCR'd columns are £10 apart, so a £1 tolerance would miss it). (5)
+Receipts, bank balance, brought forward, cash at bank, opening balance and balance at start rows
+close the income rows under a value-less Income/Turnover heading, as cost and profit rows do.
+Round 7d (rule 5 closed real income sections too early): a bank balance, brought forward, cash at
+bank, opening balance or balance at start row is now skipped (not counted, the rows go on, so
+`Opening Balance` no longer stops them before `Total Income`), and only a label starting
+"Receipts" or "Total receipts" closes them as a cash statement (`Gate receipts & programme sales`
+is an income row).
+
 `score.py` also writes `score_by_layout.csv` (agreement split by `layout`) when the extraction file
 has a `layout` column. Agreement rows carry `n_high` / `exact_rate_high` (rows where our value is
 `high` confidence) and the versus-product rows repeat their counts as `high_*` for those rows.

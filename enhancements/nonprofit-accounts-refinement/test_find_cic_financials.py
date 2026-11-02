@@ -1,6 +1,7 @@
 """Checks for find_cic_financials (no data files). Snippets marked "real" are verbatim from dev-split
 documents; the rest are made up."""
-from find_cic_financials import CA, CR, EMPLOYEES, NCA, TURNOVER, cell_value, extract, layout_of, to_number
+from find_cic_financials import (CA, CR, EMPLOYEES, NCA, TURNOVER, cell_value, extract, heading_only, layout_of,
+                                 to_number)
 
 
 def value(found: dict, f: str):
@@ -414,3 +415,232 @@ def test_fund_columns_take_the_total_across_funds():  # 06459516, 2013
     doc = ("||Income|||||\n|-|Grants & donations|2|1868|29637|31505|\n|4775|Sales & fees||5500|-|5500|\n"
            "|4776|Total income||7382|29637|37019|\n")
     assert value(extract(doc), TURNOVER) == 37019
+
+
+# ---------- Round 7 regressions: turnover coverage (snippets real, dev split, unless marked made up) ----------
+def test_turnover_ocr_spellings():  # A; real rows except "Tumnover" (made up) and the "URNOVER" mark (simplified)
+    for row, v in (("|Tumover|1|37,119|31,650|", 37119), ("|Tarnover:||82,118|83,443|", 82118),
+                   ("|'URNOVER|60,534|38,670|", 60534), ("|Turriover||41,169|5,806|", 41169),
+                   ("|Turmover|2|16,345,212|7,837,415|", 16345212), ("|Totaltumover|4529173|", 4529173),
+                   ("|Tumnover|12,345|", 12345), ("|Turnover an|2|. 448 836 £|. 446,194|", 448836)):
+        found = extract(row + "\n")
+        assert value(found, TURNOVER) == v and found[TURNOVER]["confidence"] == "high", row
+    for row in ("|Turnover analysis|5,000|4,000|", "|Turnover threshold|85,000|", "|Turnover by class|1,200|"):
+        assert TURNOVER not in extract(row + "\n"), row  # made up: longer words are not junk letters
+
+
+def test_turnover_label_variants():  # B; rows marked real, the rest made up
+    for row, v in (("|Turnover /revenue||48,804|85,375|", 48804),  # real
+                   ("|Turnover Sales|£ 125,422|£ 174,283|", 125422),  # real
+                   ("|Turnover (Revenue)|1,500|", 1500), ("|Turnover/income|2,500|", 2500),
+                   ("|Sales income|3,500|", 3500), ("|Fees received|4,500|", 4500),
+                   ("|Total incoming resources||17,207.24|", 17207.24),  # real
+                   ("|Incoming resources|5,500|", 5500), ("|Gross Income|||12,173||23,684|", 12173),  # real
+                   ("|Income and grants|6,500|", 6500), ("|Total Revenue|7,500|", 7500)):
+        assert value(extract(row + "\n"), TURNOVER) == v, row
+    assert value(extract("Fees received 4,500\n"), TURNOVER) == 4500
+    for doc in ("Income from coronavirus (COVID-19) business support grants 15,804\n", "Income funds 12,000\n",
+                "Income tax 500\n", "Income and expenditure account 1,000\n", "Income statement 2,000\n",
+                "|Income funds|12,000|\n"):
+        assert TURNOVER not in extract(doc), doc
+
+
+def test_turnover_merged_with_next_label():  # C; real rows, the prior-year-first table made up
+    for row, v in (("|Turnover Administrative Expenses|1|5700 (5768)|8664 (7990)|", 5700),
+                   ("|Turnover Cost of sales|2|32,100,537 (26,708,969)|30,182,653 (25,934,348)|", 32100537),
+                   ("|Turnover Grant Income|29,875 1,842|21,137 1000|", 29875)):
+        found = extract(row + "\n")
+        assert value(found, TURNOVER) == v and found[TURNOVER]["confidence"] == "high", row
+    found = extract("||2021|2022|\n|Turnover Cost of sales|1,000 (400)|2,000 (900)|\n")
+    assert value(found, TURNOVER) == 2000 and found[TURNOVER]["confidence"] == "high"  # this year's cell is last
+    assert TURNOVER not in extract("|Turnover Cost of sales|5,000|4,000|\n")  # one number per cell
+
+
+def test_value_after_period_heading_in_cell():  # D; real rows (08496240, 2016 and the review sample)
+    for row, v in (("|TURNOVER|Note|Period from 1 Aug 15 to 31 Mar 16 £ 268,434|Year to 31 Jul 15 £ 405,682|",
+                    268434),
+                   ("|TURNOVER|Notes|31.05.14 £ 162,067|31.05.13 £ 138,453|", 162067),
+                   ("|Turnover|Note|Year to 31 Octi9 £ 395,398|Year to 31 Oct 18 £ 294 483|", 395398)):
+        found = extract(row + "\n")
+        assert value(found, TURNOVER) == v and found[TURNOVER]["confidence"] == "high", row
+    assert cell_value("Year to 31 Oct 18 £ 294 483") == (294483, "parsed")
+    assert cell_value("Year Ended 31 March2018") == (None, "")  # a heading alone stays a heading
+    assert not heading_only(["Turnover", "Year to 31 May 21 £ 12,088"], 1)
+
+
+def test_turnover_heading_row_value_on_next_row():  # E; real
+    found = extract("|TURNOVER|Note|2015 £|2014 £|\n||1|98,854|79,898|\n")
+    assert value(found, TURNOVER) == 98854 and found[TURNOVER]["confidence"] == "high"
+
+
+def test_turnover_heading_line_value_on_next_line():  # F; headings real, value lines made up except £25,539.23
+    found = extract("##### Turnover\n\n98,854 79,898\n")
+    assert value(found, TURNOVER) == 98854 and found[TURNOVER]["confidence"] == "high"
+    assert value(extract("TURNOVER\n£ 12,345\n"), TURNOVER) == 12345
+    assert value(extract("###### Turnover\n£25,539.23\n"), TURNOVER) == 25539.23
+    for doc in ("Turnover\nPage 4\n12,345\n", "Turnover\n\n2021 2020\n", "Turnover\n\n\n\n12,345\n", "Turnover\n4\n"):
+        assert TURNOVER not in extract(doc), doc
+
+
+def test_turnover_after_heading_words_on_run_on_line():  # G; real lines, the last made up
+    found = extract("2022 Notes £ Turnover: 79828 Cost of sales: 79205 Gross profit or (loss): 623\n")
+    assert value(found, TURNOVER) == 79828 and found[TURNOVER]["confidence"] == "high"
+    found = extract("YE 31/05/2012 Sales £6,597 Expenses Room Hire 1236 Equipment 125\n")
+    assert value(found, TURNOVER) == 6597 and found[TURNOVER]["confidence"] == "high"  # Sales high since Round 7b
+    assert TURNOVER not in extract("Staff turnover was 1,000 last year\n")
+
+
+def test_dash_this_year_is_nil_on_plain_line():  # H; real, the second made up
+    found = extract("2023 2022 £ £ Turnover/income - 413 Less Expenses: Admin Expenses - 0 "
+                    "Gross Profit/(Loss) - 413\n")
+    assert value(found, TURNOVER) == 0 and found[TURNOVER]["status"] == "nil"
+    assert found[TURNOVER]["confidence"] == "review"
+    assert value(extract("Turnover - 2,997\n"), TURNOVER) == 0
+
+
+def test_number_joined_to_letters_is_not_a_value():  # I; after a real policy sentence, the rest made up
+    for doc in ("Turnover 1s partly attributable to grants received in the year.\n",
+                "Turnover 1n the year came from sales.\n", "Turnover ls partly attributable to grants.\n"):
+        assert TURNOVER not in extract(doc), doc
+
+
+def test_plain_line_turnover_confidence():  # J; made up
+    for line, conf in (("Turnover 12,345\n", "high"), ("Turnover: £ 50,000\n", "high"),
+                       ("Turnover was £12,345\n", "review"), ("Sales 12,345\n", "high"),  # Sales: Round 7b
+                       ("Turnover/sales 12,345\n", "review"), ("Turnover £0\n", "review"),
+                       ("Turnover 45\n", "review")):
+        assert extract(line)[TURNOVER]["confidence"] == conf, line
+
+
+def test_zero_total_over_zero_rows_is_high():  # K; made up
+    found = extract("|Turnover|||\n|Grants|-|-|\n|Donations|-|-|\n||0|0|\n")
+    assert value(found, TURNOVER) == 0 and found[TURNOVER]["status"] == "nil"
+    assert found[TURNOVER]["confidence"] == "high"
+
+
+# ---------- Round 7 fixes from validation on real documents ----------
+def test_cost_of_sales_ends_turnover_section():  # real (first letters lost); the second doc made up
+    doc = "| radingaccount|||\n|urnover /sales||\n|ost of sales|10,698|\n|rossProfit|(99)|\n"
+    assert TURNOVER not in extract(doc)  # "ostofsales" ends the section before any income row
+    found = extract("|Turnover|||\n|Other|5,000|\n")  # one row without an income word
+    assert value(found, TURNOVER) == 5000 and found[TURNOVER]["confidence"] == "review"
+
+
+def test_year_and_ampersand_before_merged_value():  # real
+    found = extract("|Turnover: Grossprofitor(loss):|Notes|2013 & 347,795 \"347,795,|2012 � 232,961 \"732,961|\n")
+    assert value(found, TURNOVER) == 347795 and found[TURNOVER]["confidence"] == "high"
+
+
+def test_trailing_o_label_with_value_cell():  # real
+    found = extract("|Turnover a OO|�363.64.�|ens ()|\n")
+    assert value(found, TURNOVER) == 363.64 and found[TURNOVER]["status"] == "parsed"
+
+
+def test_period_heading_value_cells_set_prior_year_first():  # real
+    found = extract("|Income|Year to 30 June 2016 £ 5686.41|30 June 2017 £ 55842.55|\n", "2017-06-30")
+    assert value(found, TURNOVER) == 55842.55 and found[TURNOVER]["confidence"] == "high"
+
+
+# ---------- Round 7b (snippets real, dev split) ----------
+def test_junk_before_merged_year_heading():  # 1
+    found = extract("|. Turnover vo|. 2023 £ 53,740|2022 £ 56,090|\n")
+    assert value(found, TURNOVER) == 53740 and found[TURNOVER]["confidence"] == "high"
+    assert value(extract("|. Turnover Ss  |' 2020 £ 45,115.|£ 2019 48,832:|\n"), TURNOVER) == 45115
+    found = extract("|Tumover|. 2020 £ -|\n")
+    assert value(found, TURNOVER) == 0 and found[TURNOVER]["status"] == "nil"
+
+
+def test_letter_joined_before_number_is_not_a_value():  # 2: "A788" is OCR for 1788
+    assert value(extract("Turnover A788 ew ey 4,863\n"), TURNOVER) != 788
+
+
+def test_junk_before_dash_is_nil():  # 3
+    found = extract("Turnover co . . - 904\n")
+    assert value(found, TURNOVER) == 0 and found[TURNOVER]["status"] == "nil"
+
+
+def test_letter_o_cell_before_two_number_cell():  # 4
+    assert value(extract("|TURNOVER - £ B|o|55,199 2957|\n"), TURNOVER) == 55199
+
+
+def test_statement_run_into_one_table_cell():  # 5: read as a plain line; "181,38]" is 181,381
+    found = extract("| . 7 2022 2021 - ; Notes £ £ TURNOVER . . 181,38] 54,568 Cost of sales 14,459 3,521 GROSS "
+                    "SURPLUS , 166,922 51,047 Administrative expenses 157,832 92,811 | | 9,090 (41,764) Other "
+                    "operating income |\n")
+    assert value(found, TURNOVER) == 181381 and found[TURNOVER]["confidence"] == "high"
+
+
+def test_revenue_reserve_is_not_turnover():  # 6
+    assert TURNOVER not in extract("Revenue Reserve (223 71)\n")
+
+
+def test_pence_after_a_space():  # 7
+    for line, v in (("## TOTALINCOME 4919 89", 4919.89), ("Total Income 21,818 53", 21818.53),
+                    ("Income 1,345 00 5000", 1345.00)):
+        assert value(extract(line + "\n"), TURNOVER) == v, line
+
+
+def test_nil_plain_line_turnover_is_high():  # 8
+    for line in ("Turnover - 2,997", "Turnover - 812", "1.1 Turnover £ - 1.1 Turnover £ -"):
+        found = extract(line + "\n")
+        assert value(found, TURNOVER) == 0 and found[TURNOVER]["status"] == "nil", line
+        assert found[TURNOVER]["confidence"] == "high", line
+
+
+def test_plain_line_income_labels_confidence():  # 9
+    for line in ("Total income £776,120", "Total income 643 291", "Sales/Income 3007"):
+        assert extract(line + "\n")[TURNOVER]["confidence"] == "high", line
+    for line in ("Income Events 386.91 C Garden 46.85", "income £ NCC Grant 1500.00 Donation 390.00 Total 1890.00",
+                 "Income of £3,358 has come from various grants",
+                 "Income £15,935", "INCOME 718,415 1,145,937"):  # bare Income without expenditure: review (Round 7c)
+        found = extract(line + "\n")
+        assert TURNOVER not in found or found[TURNOVER]["confidence"] == "review", line
+
+
+# ---------- Round 7c (snippets real, from the validation of Round 7b plain-line promotions) ----------
+def test_bare_income_high_only_beside_expenditure():  # 1
+    for line in ("Income £699 Expenses £375 Total Profit £324", "Income 2,596.00 Expenditure 2,173.00"):
+        assert extract(line + "\n")[TURNOVER]["confidence"] == "high", line
+    found = extract("Income 1,345 00 5000\n")  # a component line; the document's total came later
+    assert value(found, TURNOVER) == 1345 and found[TURNOVER]["confidence"] == "review"
+
+
+def test_narrative_after_plain_line_turnover_is_review():  # 2
+    found = extract("Total Income . £190,883 | We have continued to support many local organisations this year as "
+                    "part of our ongoing development\n")
+    assert value(found, TURNOVER) == 190883 and found[TURNOVER]["confidence"] == "review"
+
+
+def test_plain_line_money_scaled_in_thousands_document():  # 3; the prose sentence made up
+    found = extract("The financial statements are rounded to the nearest £'000.\n\n_ Income£ : 5 200,978 178,253\n")
+    assert value(found, TURNOVER) == 200978000 and found[TURNOVER]["raw"].endswith("[x1000]")
+
+
+def test_plain_line_fund_columns_take_the_total():  # 4; the columns are off by £10 in the document (OCR)
+    assert value(extract("TOTAL INCOME £10,588 46 £15,171 00 £25,769 46\n"), TURNOVER) == 25769.46
+
+
+def test_cash_statement_rows_end_income_section():  # 5; made up
+    found = extract("|Income|||\n|Opening bank balance|1,200|\n|Grants|5,000|\n")
+    assert value(found, TURNOVER) != 1200
+    # before Round 7c both rows were summed (6,200); 7c closed the rows at the balance (nothing found); since
+    # Round 7d the balance row is skipped, so Grants is the one income row (an income word: high)
+    assert value(found, TURNOVER) == 5000 and found[TURNOVER]["confidence"] == "high"
+
+
+# ---------- Round 7d (snippets real, from the validation of Round 7c) ----------
+def test_receipts_inside_a_label_does_not_end_income_section():  # 2
+    doc = ("|Sales|£|\n|---|---|\n|Bar&kitchensales|64023|\n| Gate receipts&programme sales |6481 |\n"
+           "|Sponsorship&advertising |2626 |\n|Drawprofit|2630|\n")
+    found = extract(doc, "2010-05-31")  # "Drawprofit" still ends the rows ("profit"): the first three are summed
+    assert TURNOVER not in found or not (value(found, TURNOVER) == 64023 and found[TURNOVER]["confidence"] == "high")
+    found = extract("|Income|||\n|Grants|5,000|\n|Receipts|1,000|\n")  # made up: a "Receipts" row still ends them
+    assert value(found, TURNOVER) == 5000
+
+
+def test_balance_row_skipped_inside_income_section():  # 1
+    doc = ("||Jun '20|08 -Jun 2008|\n|---|---|---|\n|Ordinary Income/Expense|||\n|Income|||\n"
+           "|Filming andDVD production ||5,05000 |\n|Grants||15,500 00|\n|Opening Balance|| 1,825 00|\n"
+           "|Persona! Investment||500 00|\n|Total Income||22,875 00|\n|Expense|||\n")
+    found = extract(doc, "2009-06-30")
+    assert value(found, TURNOVER) == 22875 and found[TURNOVER]["confidence"] in ("review", "high")
