@@ -93,6 +93,8 @@ DOC_THOUSANDS = re.compile(r"nearest\s*£\s*['’]?\s*000|nearest\s+thousand"
                            r"|(?:presented|stated|expressed|shown)\s+in\s+(?:£\s*['’]?\s*000|thousands)", re.I)
 YEAR_HEAD = re.compile(r"\s*(?:19[89]\d|20[0-3]\d)\s*(?:£\s*['’]?\s*(?:000|k)?|no\.?)\s*", re.I)  # "2018 £", "2020 No."
 POUND_YEAR = re.compile(r"\s*£?\s*(?:19[89]\d|20[0-3]\d)\s*")  # "£ 2008", "2008": a column heading, never a value (Round 9d)
+# "18/19", "2019-20", "FY 2020/2021", "2020/21 £": a financial-year heading if the years run on (see fin_year; Round 10)
+FIN_YEAR = re.compile(r"\s*(?:fy\s*)?((?:19|20)?\d\d)\s*[/–-]\s*((?:19|20)?\d\d)\s*£?\s*", re.I)
 HEAD_VALUE = re.compile(r"£\s*(?!000[\s.]*$)(\(?\d[\d,. ]*\)?)[\s.]*$")  # "Year to 31 Oct 19 £ 395,398": a heading
 #                    cell ending in its value; not "£ 000" (thousands)
 # "199 £000", "8 £000", "1998 £ 000": a number then a trailing thousands mark is a heading, never a value (Round 9)
@@ -119,8 +121,8 @@ def heading_only(cells: list[str], start: int) -> bool:
     with a blank, nil or note-only value. A heading cell ending in its value ("Year to 31 May 21 £
     12,088") is a value."""
     return all(not c.strip() or re.fullmatch(r"[\s£]*", c) or YEAR_HEAD.fullmatch(c) or POUND_YEAR.fullmatch(c)
-               or (PERIOD_CELL.search(c) and not cell_value(c)[1]) or squash(c) in ("note", "notes")
-               for c in cells[start:])
+               or fin_year(c) or (PERIOD_CELL.search(c) and not cell_value(c)[1])
+               or squash(c) in ("note", "notes") for c in cells[start:])
 PERIOD_CELL = re.compile(r"\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
                          r"|year\s*ended|period\s*ended|year\s*to\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b", re.I)
 
@@ -169,8 +171,8 @@ def cell_value(cell: str, money: bool = True) -> tuple[float | None, str]:
     """(value, status) of a table cell; status parsed, nil, or "" for no value. Stray OCR marks
     around digits are ignored. A year, date or period heading ending in £ and a money-shaped number
     gives that number."""
-    # a column heading ("2018 £", "199 £000", "£ 2008"), never a value
-    if YEAR_HEAD.fullmatch(cell) or TAIL_000.search(cell) or POUND_YEAR.fullmatch(cell):
+    # a column heading ("2018 £", "199 £000", "£ 2008", "20/21"), never a value
+    if YEAR_HEAD.fullmatch(cell) or TAIL_000.search(cell) or POUND_YEAR.fullmatch(cell) or fin_year(cell):
         return None, ""
     s = clean_cell(cell)
     t = heading_value(s) if PERIOD_CELL.search(s) or DATE.search(s) else None
@@ -201,8 +203,21 @@ def glue(digit_cell: str, value_cell: str) -> float | None:
     return -v if tok.startswith(("(", "-")) or tok.endswith(")") else v
 
 
+def fin_year(cell: str) -> int | None:
+    """Year a financial-year heading cell ends ("18/19" = 2019, "2019-20" = 2020, "FY 2020/2021" = 2021): two years,
+    the second the first plus one (Round 10). Not a fraction or date ("1/2", "31/3", "12/2020")."""
+    m = FIN_YEAR.fullmatch(cell)
+    if not m:
+        return None
+    a, b = (int(y) if len(y) == 4 else int(y) + (1900 if int(y) > 50 else 2000) for y in m.groups())
+    return b if b == a + 1 and YEAR.fullmatch(str(b)) else None
+
+
 def cell_year(cell: str) -> int | None:
-    """Year of a column heading cell ("2023", "2022 £", "31.12.18 £", "13 months to 30 June 2024")."""
+    """Year of a column heading cell ("2023", "2022 £", "31.12.18 £", "13 months to 30 June 2024", "20/21")."""
+    fy = fin_year(cell)
+    if fy:
+        return fy
     m = DATE.search(cell)
     if m:
         y = m.group(1) or m.group(2)

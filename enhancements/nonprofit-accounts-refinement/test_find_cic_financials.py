@@ -1,7 +1,7 @@
 """Checks for find_cic_financials (no data files). Snippets marked "real" are verbatim from dev-split
 documents; the rest are made up."""
-from find_cic_financials import (CA, CR, EMPLOYEES, NCA, TURNOVER, cell_value, extract, field_label, heading_only,
-                                 layout_of, to_number)
+from find_cic_financials import (CA, CR, EMPLOYEES, NCA, TURNOVER, cell_value, cell_year, extract, field_label,
+                                 header_years, heading_only, layout_of, to_number)
 
 
 def value(found: dict, f: str):
@@ -824,3 +824,20 @@ def test_cash_account_with_opening_balance_is_review():  # 6
     line = "Income £15503.13 Expenditure £13869.34\n"
     assert high(extract(line), 15503.13)
     assert review(extract("|OpeningBalance|£9450.06|\n\n" + line), 15503.13)
+
+
+# ---------- Round 10: financial-year headings (snippets real, unless marked made up) ----------
+def test_financial_year_headings_take_the_last_column():  # 1; the heading variants made up
+    doc = ("||18/19|19/20|20/21|\n|---|---|---|---|\n|Income Grant Funding|£24080|£24500|£49045|\n"
+           "|Expenditure Funding Restricted Activities|£24190.17|£19029.83|£33257.13|\n")
+    assert high(extract(doc, "2021-03-31"), 49045)  # the 20/21 column, not the oldest (24,080)
+    for cell, y in (("2018/19", 2019), ("18/19", 2019), ("2019-20", 2020), ("2020/2021", 2021), ("20/21", 2021),
+                    ("FY 20/21", 2021), ("FY2020/21", 2021), ("2020–21", 2021), ("99/00", 2000)):
+        assert cell_year(cell) == y, cell
+    assert cell_value("20/21") == (None, "") and heading_only(["", "19/20", "20/21"], 1)
+
+
+def test_fractions_and_dates_are_not_financial_years():  # 2; made up
+    assert header_years(["Debtors", "1/2", "3/4"], 1) is None
+    assert header_years(["Turnover", "31/3", "12/2020"], 1) is None
+    assert header_years(["Turnover", "18/20"], 1) is None  # not consecutive

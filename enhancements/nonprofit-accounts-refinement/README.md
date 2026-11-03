@@ -274,6 +274,15 @@ table labels needed no change, as none of the turnover labels can contain these 
 bank balance, (balance) brought forward or balance at start anywhere (letters only, so across lines and cells
 too): a cash account (`Income £15503.13 Expenditure £13869.34` beside `|OpeningBalance|£9450.06|`).
 
+Round 10 (financial-year headings). A cell that is only a financial year, two years separated by `/`, `-` or `–`,
+each two or four digits, the second the first plus one, with an optional `FY` before and `£` after (`2018/19`,
+`18/19`, `2019-20`, `2020/2021`, `FY 20/21`, `FY2020/21`), is a year heading for the year it ends (the second part;
+a two-digit year is 19xx above 50, else 20xx). It is never a value and counts as a heading cell, so
+`||18/19|19/20|20/21|` is a year-heading row: with year-end 2021-03-31 the table runs prior year first and
+`|Income Grant Funding|£24080|£24500|£49045|` gives 49,045 (`high`, then Expenditure ends the income rows), where it
+gave the oldest column, 24,080. Fractions and dates do not qualify (`1/2`, `3/4`, `31/3`, `12/2020`). A financial
+year merged with its value in one cell (`20/21 £ 2,306`) is not handled.
+
 ## Fills (v2, 2026-11-02)
 
 Owner decision: our values only fill blanks in the existing product, never replace a product
