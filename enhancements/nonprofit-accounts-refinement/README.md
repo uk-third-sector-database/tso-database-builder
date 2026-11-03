@@ -302,7 +302,8 @@ stratified by `label_kind` and re-scored after Round 9d: 82 of the 87 still rate
 (94%); income_total 19/20, section_total 20/20, plain_line 13/13, turnover 13/14, sentence 6/6, component 11/14.
 Component fills (a sole income line taken as the total) are the weakest kind: in the wrong cases
 the statement printed a larger total that OCR had displaced or merged. Users who want only
-Turnover-labelled figures can filter on `label_kind`.
+Turnover-labelled figures can filter on `label_kind`. Owner decision (2026-11-03): component fills are
+kept in the fills file, flagged by `label_kind`, rather than dropped.
 
     uv run --with-requirements ../../requirements.txt python make_fills.py
     uv run --with-requirements ../../test-requirements.txt pytest test_make_fills.py
