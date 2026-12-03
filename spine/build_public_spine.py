@@ -1,4 +1,7 @@
 import csv
+import functools
+import io
+import operator
 import pandas as pd
 import os
 import re
@@ -56,6 +59,10 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False):
     ))
 
     primary_orgs = []
+    # how many times each uid currently sits on primary_orgs: used only to answer
+    # "is x on the list?" without scanning it. The list itself (contents, repeats and
+    # order) is built exactly as before.
+    primary_org_counts = {}
 
     for x, y, source in tuples:
 
@@ -67,77 +74,18 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False):
             and source
             and 'merger' in source.lower()
         ):
-            if x in primary_orgs:
+            if primary_org_counts.get(x):
                 primary_orgs.remove(x)
-                #print(
-                #    f'Merger already found for {x} - removing from primary orgs and replacing with {y}'
-                #)
+                primary_org_counts[x] -= 1
 
             primary_orgs.append(y)
+            primary_org_counts[y] = primary_org_counts.get(y, 0) + 1
 
         ftc_dict.setdefault(x, set()).add(y)
         ftc_dict.setdefault(y, set()).add(x)
 
     return ftc_dict, primary_orgs
 
-#def read_dkane_sameas(file):
-#
-#    def get_org_code(org_id):
-#        parts = str(org_id).split('-')
-#        return parts[1] if len(parts) > 1 else None
-#
-#    try:
-#        df = pd.read_csv(file,usecols=['org_id_a','org_id_b','source','valid_from'])
-#    except IOError as e:
-#        print(f'Error reading file {file} in function read_dkane_sameas: {e}')
-#        return {}, []
-#    except ValueError as e:
-#        try:
-#            df = pd.read_csv(file,usecols=['org_id_a','org_id_b'])
-#        except IOError as e:
-#            print(f'Error reading file {file} in function read_dkane_sameas: {e}')
-#            return {}, []
-#
-#
-#    df['org_a_code'] = df['org_id_a'].apply(get_org_code)
-#    df['org_b_code'] = df['org_id_b'].apply(get_org_code)
-#
-#    codes = set(ORG_ID_MAPPING.values())
-#
-#    trimmed_df = df[df['org_a_code'].isin(codes) & df['org_b_code'].isin(codes)]
-#
-#    ftc_dict = {}
-#    tuples = list(zip(trimmed_df['org_id_a'],trimmed_df['org_id_b'],trimmed_df['source'],trimmed_df['valid_from']))
-#    # when source = 'Register of Mergers', orgB in _sameas is the transferee in mergers 
-#    # (see relationships/ccew-register-of-mergers.csv in drkane's github):
-#    #  the org that receives the merged charity and so should be the primary. 
-#    # So we want to note that and check for primacy in subspinelist.matches()
-#    # For other sources we want to allow matches to be found in both directions.
-#
-#    primary_orgs = []
-#
-#    for x,y,source,date in tuples:
-#        x_source = x.split('-')[1]
-#        y_source = y.split('-')[1]
-#        if x_source == 'CHC' and y_source == 'CHC' and 'merger' in source.lower():
-#            if x in primary_orgs:
-#                # this already has been identified as a transferee: amend mapping to reflect subsequent merger
-#                primary_orgs.remove(x)
-#                print(f'Merger already found for {x} - removing from primary orgs and replacing with {y}')
-#
-#            primary_orgs.append(y)
-#            
-#        if x in ftc_dict:
-#            ftc_dict[x].add(y)
-#        else:
-#            ftc_dict[x] = {y}
-#        if y in ftc_dict:
-#            ftc_dict[y].add(x)
-#        else:
-#            ftc_dict[y] = {x}
-#
-#    return ftc_dict, primary_orgs
-    
 
 # linkage lookup tables used by SubSpineOrg.matches() and MainOrgList.merge().
 # These are populated by load_linkage_tables(), called from process_csvs_to_build_spine(),
@@ -170,10 +118,29 @@ class ExtraInfo(BaseModel):
     source: str = ''
     source_register: str = ''
 
+    def eq_key(self) -> tuple:
+        """The values __eq__ compares - every field except `source` - as a tuple, so
+        that two rows are equal exactly when their keys are equal and the key can be
+        kept in a set for fast "is this row already here?" tests."""
+        d = self.__dict__
+        return (d['uid'], d['organisationname'], d['normalisedname'], d['fulladdress'],
+                d['city'], d['postcode'], d['registerdate'], d['removeddate'],
+                d['source_register'])
+
     def __eq__(self, value: "ExtraInfo") -> bool:
+        if type(value) is ExtraInfo and type(self) is ExtraInfo:
+            return self.eq_key() == value.eq_key()
+        # anything else (never produced by the build): the original comparison
         return self.model_dump(exclude="source") == value.model_dump(exclude="source")
 
     def isempty(self):
+        # every field other than uid / source / source_register is blank
+        if type(self) is ExtraInfo:
+            d = self.__dict__
+            for field in EXTRA_INFO_CONTENT_FIELDS:
+                if d[field] != '':
+                    return False
+            return True
         fields = list(type(self).model_fields.keys())
         fields.remove('uid')
         fields.remove('source')
@@ -181,8 +148,18 @@ class ExtraInfo(BaseModel):
         return all(getattr(self, field) == '' for field in fields)
     
     def __hash__(self):
-        return hash(self.model_dump(exclude="source"))
+        # consistent with __eq__: equal rows hash alike. (Rows are mutable, so a row
+        # must not be edited while it sits in a set or is a dict key.)
+        return hash(self.eq_key())
     
+
+
+# the fields ExtraInfo.isempty() inspects, in field order (read off the class, so a new
+# field is picked up automatically)
+EXTRA_INFO_CONTENT_FIELDS = tuple(
+    field for field in ExtraInfo.model_fields
+    if field not in ('uid', 'source', 'source_register')
+)
 
 
 EXTRA_INFO_SORT_FIELDS = (
@@ -199,12 +176,22 @@ EXTRA_INFO_SORT_FIELDS = (
 )
 
 
+_extra_info_sort_values = operator.attrgetter(*EXTRA_INFO_SORT_FIELDS)
+
+
 def extra_info_sort_key(value):
     """Stable ordering for supplementary rows from sets and merged sources."""
     if isinstance(value, dict):
         get_value = value.get
     else:
-        get_value = lambda field, default='': getattr(value, field, default)
+        try:
+            # the usual case - a row object holding every sort field: read them all
+            # in one step. Same key as the general route below.
+            values = _extra_info_sort_values(value)
+        except AttributeError:
+            get_value = lambda field, default='': getattr(value, field, default)
+        else:
+            return tuple(['' if v is None else str(v) for v in values])
     return tuple(
         '' if get_value(field, '') is None else str(get_value(field, ''))
         for field in EXTRA_INFO_SORT_FIELDS
@@ -375,12 +362,28 @@ def has_placeholder_register_date(org):
             and org.registerdate in CH_SOCIETY_PLACEHOLDER_REGISTER_DATES)
 
 
+@functools.cache
+def _read_spine_date(date_str):
+    # The one place a dd/mm/yyyy date is read. Results are remembered per distinct
+    # string (the registers repeat dates heavily); an unreadable date raises exactly
+    # as datetime.strptime does, and failures are not remembered.
+    return datetime.strptime(date_str, '%d/%m/%Y')
+
+
 def parse_spine_date(date_str):
     """A dd/mm/yyyy spine date as a datetime, or None when blank or unreadable."""
     try:
-        return datetime.strptime(date_str, '%d/%m/%Y') if date_str else None
+        return _read_spine_date(date_str) if date_str else None
     except ValueError:
         return None
+
+
+def parse_spine_date_strict(date_str):
+    """A dd/mm/yyyy spine date as a datetime, or None when blank. Unlike
+    parse_spine_date(), an unreadable date raises ValueError (it stops the build)."""
+    if date_str:
+        return _read_spine_date(date_str)
+    return None
 
 
 # The Companies House number forms from which a Mutuals Public Register (FCA) society
@@ -631,7 +634,6 @@ class CoreOrganisation(BaseModel): # orgs for public spine
 
     matched_orgs: list =  Field(default_factory=list) # list of (SubSpineOrg,matchtype:str) tuples
     sorted_matches: list[MatchInfo] =  Field(default_factory=list)
-    sorted_extras: list[ExtraInfo] =  Field(default_factory=list)
 
     @field_validator('extras', mode='before')
     def validate_extras(cls,values):
@@ -679,6 +681,13 @@ class CoreOrganisation(BaseModel): # orgs for public spine
 
         new_main_rows = []
         assured_matched_orgs = []
+        # Fast membership tests. self.extras and assured_matched_orgs stay ordered
+        # lists, filled exactly as before; these only answer "already there?".
+        # - extras_seen holds the comparison key of every row in self.extras.
+        # - assured_by_uid groups assured_matched_orgs by uid: two records can only be
+        #   equal if their uids are, so only same-uid records need the full comparison.
+        extras_seen = {x.eq_key() for x in self.extras}
+        assured_by_uid = {}
 
         for matchtype in matchtype_order:
             
@@ -697,11 +706,16 @@ class CoreOrganisation(BaseModel): # orgs for public spine
 
                 if not matchtype == 'companyid - companyid':
                     assured_matched_orgs.append(matched_org)
+                    assured_by_uid.setdefault(matched_org.uid, []).append(matched_org)
                     e = matched_org.to_extra_info()
-                    if not e in self.extras:
-                        self.extras.append(e) 
+                    key = e.eq_key()
+                    if key not in extras_seen:
+                        extras_seen.add(key)
+                        self.extras.append(e)
                     for e in matched_org.extras:
-                        if not e in self.extras:
+                        key = e.eq_key()
+                        if key not in extras_seen:
+                            extras_seen.add(key)
                             self.extras.append(e)
                     self.sorted_matches.append(MatchInfo(uid = self.uid, 
                         orgA_id_in_source = self.id_in_source,
@@ -713,7 +727,7 @@ class CoreOrganisation(BaseModel): # orgs for public spine
                         match_type = matchtype))
 
                 else:
-                    if not matched_org in assured_matched_orgs:
+                    if not matched_org in assured_by_uid.get(matched_org.uid, ()):
                         if not matched_org.source.lower() in ['careinspectoratescot','carequalitycommission']:
                             new_main_rows.append(matched_org)
 
@@ -737,12 +751,8 @@ class CoreOrganisation(BaseModel): # orgs for public spine
         3. Consolidate extras 
         """
 
-        def parse_date(date_str):
-            """ Convert date string to datetime object (if valid). """
-            try:
-                return datetime.strptime(date_str, '%d/%m/%Y') if date_str else None
-            except ValueError:
-                return None
+        # lenient date reader: blank or unreadable -> None
+        parse_date = parse_spine_date
 
         def fix_dates_set(dates, order):
             """ Get earliest (order=0) or latest (order=-1) date from a set. """
@@ -1175,6 +1185,22 @@ class SubSpineOrg(BaseModel):  # sub spine format (per source)
 PLACEHOLDER_COMPANYID_CLUSTER_SIZE = 4
 
 
+def index_list_holds(entries, org):
+    """Exactly `org in entries` for a list of organisations, but quicker.
+
+    `in` asks, for each entry in turn, "is it this very object, or equal to it?".
+    Equality between two organisations compares every field (their absorbed records
+    and supplementary rows included), which is slow, and two organisations can only be
+    equal if their uids are. So the full comparison is run only against entries with
+    the same uid; the answer is the same.
+    """
+    uid = org.uid
+    for entry in entries:
+        if entry is org or (entry.uid == uid and entry == org):
+            return True
+    return False
+
+
 class MainOrgList:
     def __init__(self):
         self._store: dict[str, CoreOrganisation] = {}
@@ -1230,7 +1256,7 @@ class MainOrgList:
             if key:
                 if key not in dictionary:
                     dictionary[key] = [org]
-                elif org not in dictionary[key]:
+                elif not index_list_holds(dictionary[key], org):
                     dictionary[key].append(org)
 
 
@@ -1464,16 +1490,19 @@ class MainOrgList:
             name: len(holders) for name, holders in ni_ch_name_holders.items()
         }
 
+        # The Register of Mergers "primary" uids as a set, for fast membership tests. It
+        # is rebuilt from the list on every call so the list stays the single source of
+        # truth (which uids are on it is decided in read_dkane_sameas).
+        primary_ccew_uids = set(primary_ccew_orgs_ftc)
+
         def check_removal_dates(subspine_org, matched_orgs):
             ''' 
             if any matched orgs are from the same source as subspine_org, check for removal dates:
             the primary org is the one without a removal date, or with the most recent removal date.
             '''
 
-            def parse_date(date_str):
-                if date_str:
-                    return datetime.strptime(date_str, '%d/%m/%Y')
-                return None
+            # strict date reader: blank -> None, unreadable -> ValueError
+            parse_date = parse_spine_date_strict
             
             org_merging_on_remdate = parse_date(subspine_org.removeddate)
 
@@ -1519,7 +1548,7 @@ class MainOrgList:
                 #print('\nmatch: ',this_subspine_org.uid,this_subspine_org.normalisedname,' \n   to: ',matched_org)
                 check_removal_dates(this_subspine_org, matched_org)
                 # check if this org should be primary rather than matched:
-                if (this_subspine_org.uid in primary_ccew_orgs_ftc):
+                if (this_subspine_org.uid in primary_ccew_uids):
                     #print(f"primary org found ({this_subspine_org.uid})")
                     # this is the primary org in the match
                     new_coreorg = this_subspine_org.to_core_org()
@@ -1528,7 +1557,10 @@ class MainOrgList:
                     for m,matchtype in matched_org:
                         new_coreorg.matched_orgs.extend([i for i in m.matched_orgs if i not in new_coreorg.matched_orgs])
                         reverted_m = SubSpineOrg(**m.__dict__)  # need to downgrade matched coreorg to subspine, and put it as a match in new_coreorg.
-                        self.add_to_stores(reverted_m)
+                        # (an add_to_stores(reverted_m) call used to sit here. It had no
+                        # lasting effect: reverted_m has m's uid, name, companyid and
+                        # id_in_source, and remove_from_stores(m) deletes every entry
+                        # with that uid under exactly those keys, and the uid's row.)
                         self.remove_from_stores(m)
                         new_coreorg.matched_orgs.append((reverted_m,matchtype))
                         self.add_to_stores(new_coreorg)
@@ -1652,9 +1684,12 @@ class MainOrgList:
         print('\n\nsort_extras complete.')
 
 
+        # The supplementary rows are collected in memory (same csv text as the file that
+        # used to be written first), then read by pandas, de-duplicated and written to
+        # disk once at the end - instead of written, re-read and rewritten.
         # newline='' is required by the csv module: without it, Windows doubles every line ending
         with open(filename_main, "w+", newline='', encoding='utf-8') as out_main:
-            with open(filename_extras, "w+", newline='', encoding='utf-8') as out_extras:
+            with io.StringIO(newline='') as out_extras:
                 with open(filename_matches, 'w+', newline='', encoding='utf-8') as out_matches:
 
                     main_csv = csv.DictWriter(out_main, fieldnames=SPINE_CSV_FIELDS)
@@ -1677,11 +1712,15 @@ class MainOrgList:
 
                             for row in org.to_match_csv():
                                 matches_csv.writerow(row)
-        
-        # remove duplicates from supplementary.csv
-        df = pd.read_csv(filename_extras)
+
+                # remove duplicates from supplementary.csv. pandas reads the text
+                # exactly as it read the intermediate file, so its handling of
+                # blanks, numbers and quoting - and therefore the output - is the same.
+                out_extras.seek(0)
+                df = pd.read_csv(out_extras)
+
         df.drop_duplicates(inplace=True)
-        df.to_csv(filename_extras, index=False) 
+        df.to_csv(filename_extras, index=False)
         print(f'\nFiles written to {filename_main}, {filename_matches}, {filename_extras}\n')
 
 

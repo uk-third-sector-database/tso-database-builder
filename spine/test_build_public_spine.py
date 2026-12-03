@@ -3337,3 +3337,253 @@ def test_name_housing_counts_a_name_from_a_company_joined_by_ftc(tmp_path):
         ('GB-COH-SP001823RS', 'ftc'),
         ('GB-SHPE-4440', 'name - housing'),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Speed-up of the build (Dec 2026): these changes must not alter any output.
+# The tests below pin the pieces whose behaviour the speed-up relies on.
+# ---------------------------------------------------------------------------
+
+_EXTRA_FIELDS_COMPARED = ['uid', 'organisationname', 'normalisedname', 'fulladdress',
+                          'city', 'postcode', 'registerdate', 'removeddate',
+                          'source_register']
+
+
+def _original_extra_info_eq(a, b):
+    # the comparison ExtraInfo.__eq__ made before the speed-up
+    return a.model_dump(exclude="source") == b.model_dump(exclude="source")
+
+
+def test_extra_info_eq_and_hash_agree():
+    base = dict(uid='GB-CHC-1', organisationname='A', normalisedname='A',
+                fulladdress='1 High St', city='Town', postcode='AB1 2CD',
+                registerdate='01/02/2003', removeddate='04/05/2006',
+                source='ccew', source_register='CCEW')
+    rows = [ExtraInfo(**base), ExtraInfo(**base), ExtraInfo(**{**base, 'source': 'oscr'}),
+            ExtraInfo(uid='GB-CHC-1'), ExtraInfo(uid='GB-CHC-1', source='x')]
+    # one row differing from `base` in each compared field in turn
+    rows += [ExtraInfo(**{**base, field: 'different'}) for field in _EXTRA_FIELDS_COMPARED]
+
+    for a in rows:
+        for b in rows:
+            assert (a == b) == _original_extra_info_eq(a, b)
+            assert (a != b) == (not _original_extra_info_eq(a, b))
+            if a == b:
+                assert hash(a) == hash(b)
+            assert (a == b) == (a.eq_key() == b.eq_key())
+
+    # `source` is ignored, every other field counts
+    assert rows[0] == rows[2] and hash(rows[0]) == hash(rows[2])
+    assert all(rows[0] != other for other in rows[5:])
+    # rows can now be kept in a set, and membership agrees with a list scan
+    as_set = set(rows)
+    assert len(as_set) == 2 + len(_EXTRA_FIELDS_COMPARED)
+    probe = ExtraInfo(**{**base, 'source': 'anything'})
+    assert (probe in as_set) and (probe in rows)
+    # the key covers every field except `source`: a new field must be added to it
+    assert set(_EXTRA_FIELDS_COMPARED) == set(ExtraInfo.model_fields) - {'source'}
+    # an edited row compares by its new values (the key is not cached)
+    edited = ExtraInfo(**base)
+    edited.city = 'Elsewhere'
+    assert edited != rows[0] and edited.eq_key() != rows[0].eq_key()
+    # comparison with another kind of record still uses the original comparison
+    org = SubSpineOrg(**sub_spine_entry_creator({"uid": "GB-CHC-1"}))
+    assert (rows[3] == org) == (rows[3].model_dump(exclude="source") == org.model_dump(exclude="source"))
+
+
+def _original_lenient_parse_date(date_str):
+    # the function that was nested in CoreOrganisation.sort_extras()
+    try:
+        return datetime.strptime(date_str, '%d/%m/%Y') if date_str else None
+    except ValueError:
+        return None
+
+
+def _original_strict_parse_date(date_str):
+    # the function nested in MainOrgList.merge() / check_removal_dates(): kept
+    # separate, because an unreadable date stops the build there
+    if date_str:
+        return datetime.strptime(date_str, '%d/%m/%Y')
+    return None
+
+
+@pytest.mark.parametrize("value", [
+    '', None, '01/01/1981', '31/12/1999', '29/02/2000', '1/2/2003', '01/02/03',
+    '29/02/2001', '31/04/2010', '2020-01-31', '01-02-2003', '01/02/2003 ', ' 01/02/2003',
+    '00/00/0000', 'not a date', '32/01/2000', '01/13/2000', '0', 'nan', '01/01/0001',
+    '31/12/9999', '01/01/10000',
+])
+def test_parse_spine_date_matches_the_function_it_replaced(value):
+    assert parse_spine_date(value) == _original_lenient_parse_date(value)
+    # the strict reader agrees wherever it does not raise
+    try:
+        strict = _original_strict_parse_date(value)
+    except ValueError:
+        assert parse_spine_date(value) is None
+    else:
+        assert parse_spine_date(value) == strict
+    # ... and the strict reader now used in merge() behaves as the one it replaced
+    try:
+        expected = _original_strict_parse_date(value)
+    except ValueError:
+        with pytest.raises(ValueError):
+            parse_spine_date_strict(value)
+    else:
+        assert parse_spine_date_strict(value) == expected
+    # asking twice gives the same answer (readable dates are remembered)
+    assert parse_spine_date(value) == _original_lenient_parse_date(value)
+
+
+@pytest.mark.parametrize("reader", [parse_spine_date, parse_spine_date_strict])
+def test_date_readers_reject_non_text_as_before(reader):
+    for original in (_original_lenient_parse_date, _original_strict_parse_date):
+        with pytest.raises(TypeError):
+            original(20200131)
+    with pytest.raises(TypeError):
+        reader(20200131)
+    assert reader(0) is None and reader('') is None and reader(None) is None
+
+
+def _original_extra_info_sort_key(value):
+    if isinstance(value, dict):
+        get_value = value.get
+    else:
+        get_value = lambda field, default='': getattr(value, field, default)
+    return tuple(
+        '' if get_value(field, '') is None else str(get_value(field, ''))
+        for field in EXTRA_INFO_SORT_FIELDS
+    )
+
+
+def _original_isempty(extra):
+    fields = list(type(extra).model_fields.keys())
+    fields.remove('uid')
+    fields.remove('source')
+    fields.remove('source_register')
+    return all(getattr(extra, field) == '' for field in fields)
+
+
+def test_extra_info_sort_key_and_isempty_are_unchanged():
+    class Partial:          # an object lacking most of the sort fields
+        uid = 'GB-CHC-3'
+        city = None
+
+    full = dict(uid='GB-CHC-1', organisationname='A', normalisedname='A',
+                fulladdress='1 High St', city='Town', postcode='AB1 2CD',
+                registerdate='01/02/2003', removeddate='04/05/2006',
+                source='ccew', source_register='CCEW')
+    rows = [ExtraInfo(**full), ExtraInfo(uid='GB-CHC-2'), ExtraInfo(uid='', source='x'),
+            ExtraInfo(uid='GB-CHC-2', source_register='CCEW'),
+            ExtraInfo(uid='GB-CHC-2', removeddate='01/01/2001')]
+    rows += [ExtraInfo(uid='GB-CHC-2', **{field: 'x'})
+             for field in ExtraInfo.model_fields if field != 'uid']
+    odd = ExtraInfo(uid='GB-CHC-2')
+    odd.city = None          # not produced by the build, but the key must still agree
+    odd.postcode = 12
+    values = rows + [odd, full, {'uid': 'GB-CHC-9'}, {'uid': None, 'city': 5}, {}, Partial(),
+                     SubSpineOrg(**sub_spine_entry_creator({"uid": "GB-CHC-1"}))]
+    for value in values:
+        assert extra_info_sort_key(value) == _original_extra_info_sort_key(value)
+        assert type(extra_info_sort_key(value)) is tuple
+    for row in rows + [odd]:
+        assert row.isempty() == _original_isempty(row)
+    assert sorted(rows, key=extra_info_sort_key) == sorted(rows, key=_original_extra_info_sort_key)
+
+
+def test_index_list_holds_agrees_with_in():
+    def core(uid, name='SAME NAME', **overrides):
+        return SubSpineOrg(**sub_spine_entry_creator(
+            {"uid": uid, "normalisedname": name, **overrides})).to_core_org()
+
+    a, a_twin, b = core('GB-CHC-1'), core('GB-CHC-1'), core('GB-CHC-2')
+    a_changed = core('GB-CHC-1', city='Elsewhere')
+    a_absorbed = core('GB-CHC-1')
+    a_absorbed.matched_orgs.append(
+        (SubSpineOrg(**sub_spine_entry_creator({"uid": "GB-SC-9"})), 'ftc'))
+    everything = [a, a_twin, b, a_changed, a_absorbed]
+    for probe in everything:
+        for entries in ([], [a], [b], [b, a], [a_twin], [a_changed, b],
+                        [a_absorbed], [b, a_changed, a_absorbed], everything):
+            assert index_list_holds(entries, probe) == (probe in entries)
+
+
+def test_primary_list_from_same_as_file_is_unchanged(tmp_path):
+    # merger chains, repeats, a non-merger row, a non-charity merger row and a blank source
+    rows = [("GB-CHC-1", "GB-CHC-2", "Register of Mergers"),
+            ("GB-CHC-2", "GB-CHC-3", "Register of Mergers"),
+            ("GB-CHC-4", "GB-CHC-3", "register of MERGERS"),
+            ("GB-CHC-3", "GB-CHC-5", "Register of Mergers"),
+            ("GB-CHC-6", "GB-CHC-7", "manual"),
+            ("GB-SC-SC000001", "GB-CHC-8", "Register of Mergers"),
+            ("GB-CHC-9", "GB-CHC-3", "Register of Mergers"),
+            ("GB-CHC-3", "GB-CHC-9", "Register of Mergers"),
+            ("GB-CHC-10", "GB-CHC-11", ""),
+            ("GB-CHC-5", "GB-CHC-5", "Register of Mergers"),
+            ("GB-CHC-12", "GB-CHC-2", "Register of Mergers")]
+    sameas = write_csv(str(tmp_path / 'sameas.csv'),
+                       [{"org_id_a": a, "org_id_b": b, "source": s} for a, b, s in rows],
+                       ["org_id_a", "org_id_b", "source"])
+
+    # the list as the original loop built it
+    expected = []
+    for x, y, source in rows:
+        if (x.split('-')[1] == 'CHC' and y.split('-')[1] == 'CHC'
+                and source and 'merger' in source.lower()):
+            if x in expected:
+                expected.remove(x)
+            expected.append(y)
+
+    _, primary = read_dkane_sameas(sameas)
+    assert primary == expected
+    assert isinstance(primary, list)
+
+
+def test_supplementary_file_matches_the_write_reread_rewrite_route(tmp_path):
+    # values that pandas alters on the way through: 'NA' (read as missing), a number
+    # with leading zeros, a comma, a quote, a line break, and an exact duplicate row
+    def charity(n, **overrides):
+        return sub_spine_entry_creator({
+            "uid": f"GB-CHC-{n}", "organisationname": f"Charity {n}",
+            "normalisedname": f"CHARITY {n}", "source": "ccew",
+            "source_register": "CCEW", "id_in_source": str(n), **overrides})
+
+    def extra(n, **overrides):
+        return extra_csv_entry_creator({"uid": f"GB-CHC-{n}", "source": "ccew",
+                                        "source_register": "CCEW", **overrides})
+
+    supplementary = [
+        extra(1, organisationname='NA', normalisedname='NA'),
+        extra(1, fulladdress='007', city='Town, "The" Old', postcode='AB1 2CD'),
+        extra(2, organisationname='Line\nbreak', normalisedname='LINE BREAK'),
+        extra(2, registerdate='01/02/2003'),
+        extra(3, organisationname='Other name', normalisedname='OTHER NAME'),
+        extra(3, organisationname='Other name', normalisedname='OTHER NAME'),
+    ]
+    files = [write_input_data_to_tmp_file([charity(1), charity(2), charity(3), charity(4)],
+                                          supplementary, SUB_SPINE_CSV_FIELDS)]
+    sameas = write_csv(str(tmp_path / 'sameas.csv'), [], ["org_id_a", "org_id_b", "source"])
+    oscr_links = write_csv(str(tmp_path / 'oscr-links.csv'), [],
+                           ["org_id_a", "org_id_b", "source"])
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=oscr_links)
+    out = [str(tmp_path / name) for name in ('s.csv', 'x.csv', 'm.csv')]
+    main_orgs.write_out(*out)
+    with open(out[1], 'rb') as f:
+        written = f.read()
+
+    # the original route: csv rows to a file, read back by pandas, de-duplicated, rewritten
+    reference = str(tmp_path / 'reference.csv')
+    with open(reference, "w+", newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=EXTRA_DETAILS_CSV_FIELDS)
+        writer.writeheader()
+        for org in main_orgs._store.values():
+            for row in org.to_extras_csv():
+                writer.writerow({key: row[key] for key in EXTRA_DETAILS_CSV_FIELDS if key in row})
+    df = pd.read_csv(reference)
+    df.drop_duplicates(inplace=True)
+    df.to_csv(reference, index=False)
+    with open(reference, 'rb') as f:
+        expected = f.read()
+
+    assert written == expected
+    assert written.count(b'\n') > 2      # the file is not just a header
