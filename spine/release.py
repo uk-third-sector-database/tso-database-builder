@@ -285,6 +285,29 @@ def _csv_rows(
         problems.add(f"{path.name}: could not be read: {exc}")
 
 
+def _frame_rows(
+    filename: str,
+    frame,
+    expected_header: Sequence[str],
+    problems: _Problems,
+) -> Iterator[Tuple[int, Dict[str, str]]]:
+    """Yield the rows of a text table already in memory, numbered as the
+    logical rows of its file (the header is row 1) after checking the header.
+    """
+
+    header = [str(column) for column in frame.columns]
+    if header != list(expected_header):
+        problems.add(
+            f"{filename}: header is {header!r}; expected "
+            f"{list(expected_header)!r}"
+        )
+        return
+    for logical_row, values in enumerate(
+        frame.itertuples(index=False, name=None), start=2
+    ):
+        yield logical_row, dict(zip(expected_header, values))
+
+
 def _valid_uid(uid: str) -> bool:
     return bool(UID_RE.fullmatch(uid))
 
@@ -385,6 +408,37 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
     filenames and package payload remain an exact whitelist.
     """
 
+    return _validate(data_dir, None)
+
+
+def validate_release_frames(
+    data_dir: Path | str,
+    frames: Mapping[str, object],
+) -> ValidationResult:
+    """Run the same checks on tables already held in memory.
+
+    *frames* maps each canonical file name to a text table (as read by
+    ``spine.release_io``) holding exactly what was just written to that file
+    in *data_dir*. The files must still exist: their sizes and SHA-256 hashes
+    are taken from disk. What this variant cannot see is damage to the CSV
+    text itself (a malformed quote, a row with the wrong number of fields);
+    ``validate_release`` and ``prepare_release`` read the files and do.
+    """
+
+    missing = [name for name in CSV_HEADERS if name not in frames]
+    if missing:
+        raise ReleaseValidationError(
+            [f"no in-memory table supplied for: {name}" for name in missing]
+        )
+    return _validate(data_dir, frames)
+
+
+def _validate(
+    data_dir: Path | str,
+    frames: Mapping[str, object] | None,
+) -> ValidationResult:
+    """Shared checks; rows come from *frames* if given, else from the files."""
+
     data_dir = Path(data_dir)
     problems = _Problems()
     warnings: List[str] = []
@@ -417,14 +471,17 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
     rows_by_file: Dict[str, int] = {name: 0 for name in CSV_HEADERS}
     metrics: Dict[str, int] = {}
 
+    def _release_rows(name: str) -> Iterator[Tuple[int, Dict[str, str]]]:
+        if frames is None:
+            return _csv_rows(paths[name], CSV_HEADERS[name], problems)
+        return _frame_rows(name, frames[name], CSV_HEADERS[name], problems)
+
     spine_uids = set()
     active_spine_rows = 0
     removed_spine_rows = 0
     blank_spine_names = 0
     removed_before_registered_rows = 0
-    for logical_row, row in _csv_rows(
-        paths[SPINE_FILENAME], CSV_HEADERS[SPINE_FILENAME], problems
-    ):
+    for logical_row, row in _release_rows(SPINE_FILENAME):
         rows_by_file[SPINE_FILENAME] += 1
         uid = row["uid"]
         uid_valid = _check_uid(
@@ -522,9 +579,7 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
     match_endpoints = set()
     match_keys: Dict[Tuple[str, str, str], int] = {}
     blank_match_references = 0
-    for logical_row, row in _csv_rows(
-        paths[MATCHES_FILENAME], CSV_HEADERS[MATCHES_FILENAME], problems
-    ):
+    for logical_row, row in _release_rows(MATCHES_FILENAME):
         rows_by_file[MATCHES_FILENAME] += 1
         uid = row["uid"]
         org_a = row["orgA_uid"]
@@ -639,11 +694,7 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
     supplementary_uids = set()
     supplementary_fingerprints: Dict[bytes, int] = {}
     empty_supplementary_rows = 0
-    for logical_row, row in _csv_rows(
-        paths[SUPPLEMENTARY_FILENAME],
-        CSV_HEADERS[SUPPLEMENTARY_FILENAME],
-        problems,
-    ):
+    for logical_row, row in _release_rows(SUPPLEMENTARY_FILENAME):
         rows_by_file[SUPPLEMENTARY_FILENAME] += 1
         fingerprint = _row_fingerprint(
             tuple(row[field] for field in CSV_HEADERS[SUPPLEMENTARY_FILENAME])
@@ -699,9 +750,7 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
     sic_pairs: Dict[Tuple[str, str], int] = {}
     four_digit_sic_rows = 0
     five_digit_sic_rows = 0
-    for logical_row, row in _csv_rows(
-        paths[SIC_FILENAME], CSV_HEADERS[SIC_FILENAME], problems
-    ):
+    for logical_row, row in _release_rows(SIC_FILENAME):
         rows_by_file[SIC_FILENAME] += 1
         uid = row["uid"]
         sic = row["SIC"]

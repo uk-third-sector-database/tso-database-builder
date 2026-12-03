@@ -431,3 +431,40 @@ def test_ch_society_record_is_deferred_to_fca_deregistration():
     # the exception belongs to the Companies House comparison only
     other = _compare_source("OSCR", {"GB-COH-IP17815R"}, final_spine, parents)
     assert other.fca_deferred_links == ()
+
+
+def test_in_memory_check_agrees_with_the_file_based_check(tmp_path):
+    from spine.release_io import read_str_csv
+    from spine.source_alignment import check_source_alignment_frames
+
+    spine, matches, ccew, oscr, ccni, companies_house = make_sources(tmp_path)
+    sources = dict(ccew=ccew, oscr=oscr, ccni=ccni,
+                   companies_house=companies_house)
+
+    from_files = check_source_alignment(spine=spine, matches=matches, **sources)
+    from_frames = check_source_alignment_frames(
+        spine_frame=read_str_csv(spine), matches_frame=read_str_csv(matches),
+        spine=spine, matches=matches, **sources)
+
+    assert from_frames == from_files
+
+
+def test_ch_status_reader_parses_only_the_three_needed_columns(tmp_path):
+    from spine.source_alignment import read_companies_house_status
+
+    path = tmp_path / "CH.all.csv"
+    write_csv(
+        path,
+        ("uid", "organisationname", "SIC", "iteration", "removeddate"),
+        ({"uid": "GB-COH-00000001", "organisationname": "A, B", "SIC": "1",
+          "iteration": "07/2026", "removeddate": ""},),
+    )
+
+    frame = read_companies_house_status(path)
+
+    assert sorted(frame.columns) == ["iteration", "removeddate", "uid"]
+    assert active_companies_house_uids(path) == {"GB-COH-00000001"}
+
+    write_csv(path, ("uid", "iteration"), ({"uid": "x", "iteration": "2022"},))
+    with pytest.raises(SourceAlignmentInputError, match="removeddate"):
+        active_companies_house_uids(path)

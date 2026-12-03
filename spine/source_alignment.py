@@ -41,6 +41,8 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, Mapping, Sequence, TextIO
 
+from spine.release_io import read_str_csv
+
 
 class SourceAlignmentInputError(ValueError):
     """Raised when an input cannot support a trustworthy alignment check."""
@@ -163,22 +165,63 @@ def _rows(
             ) from exc
 
 
-def load_final_spine(path: Path | str) -> Dict[str, str]:
-    """Return direct spine UID -> final removed date, rejecting duplicates."""
+def _frame_columns(
+    frame,
+    required_fields: Sequence[str],
+    path: Path | str,
+) -> Iterator[tuple]:
+    """Yield one tuple per row of the named columns of an in-memory table,
+    after the same required-column check that ``_rows`` applies to a file."""
+
+    missing = sorted(set(required_fields) - set(frame.columns))
+    if missing:
+        raise SourceAlignmentInputError(
+            f"{path} is missing required column(s): " + ", ".join(missing)
+        )
+    return zip(*(frame[field] for field in required_fields))
+
+
+def _final_spine(
+    pairs: Iterable[tuple],
+    path: Path | str,
+) -> Dict[str, str]:
+    """Core of ``load_final_spine`` over (uid, removeddate) pairs."""
 
     result: Dict[str, str] = {}
-    for row in _rows(path, ("uid", "removeddate")):
-        uid = _clean(row["uid"])
+    for raw_uid, raw_removed in pairs:
+        uid = _clean(raw_uid)
         if not uid:
             raise SourceAlignmentInputError(f"{path} contains a blank spine UID")
         if uid in result:
             raise SourceAlignmentInputError(
                 f"{path} contains duplicate spine UID {uid!r}"
             )
-        result[uid] = _clean(row["removeddate"])
+        result[uid] = _clean(raw_removed)
     if not result:
         raise SourceAlignmentInputError(f"{path} contains no spine rows")
     return result
+
+
+def load_final_spine(path: Path | str) -> Dict[str, str]:
+    """Return direct spine UID -> final removed date, rejecting duplicates."""
+
+    fields = ("uid", "removeddate")
+    return _final_spine(
+        ((row["uid"], row["removeddate"]) for row in _rows(path, fields)),
+        path,
+    )
+
+
+def final_spine_from_frame(frame, path: Path | str) -> Dict[str, str]:
+    """``load_final_spine`` for a spine text table already in memory.
+
+    *path* names the file the table was written to; it is used only to word
+    error messages the same way as the file-based check.
+    """
+
+    return _final_spine(
+        _frame_columns(frame, ("uid", "removeddate"), path), path
+    )
 
 
 def load_absorption_parents(
@@ -192,13 +235,45 @@ def load_absorption_parents(
     status of either endpoint.
     """
 
+    fields = ("uid", "orgA_uid", "orgB_uid")
+    return _absorption_parents(
+        (
+            (row["uid"], row["orgA_uid"], row["orgB_uid"])
+            for row in _rows(path, fields)
+        ),
+        path,
+        final_spine,
+    )
+
+
+def absorption_parents_from_frame(
+    frame,
+    path: Path | str,
+    final_spine: Mapping[str, str],
+) -> Dict[str, str]:
+    """``load_absorption_parents`` for a matches text table in memory."""
+
+    return _absorption_parents(
+        _frame_columns(frame, ("uid", "orgA_uid", "orgB_uid"), path),
+        path,
+        final_spine,
+    )
+
+
+def _absorption_parents(
+    triples: Iterable[tuple],
+    path: Path | str,
+    final_spine: Mapping[str, str],
+) -> Dict[str, str]:
+    """Core of ``load_absorption_parents`` over (uid, orgA_uid, orgB_uid)."""
+
     parents: Dict[str, str] = {}
-    for row in _rows(path, ("uid", "orgA_uid", "orgB_uid")):
-        parent = _clean(row["uid"])
+    for raw_parent, raw_org_a, raw_org_b in triples:
+        parent = _clean(raw_parent)
         if not parent:
             continue
-        org_a = _clean(row["orgA_uid"])
-        org_b = _clean(row["orgB_uid"])
+        org_a = _clean(raw_org_a)
+        org_b = _clean(raw_org_b)
         if not org_a or not org_b:
             raise SourceAlignmentInputError(
                 f"{path} has a nonblank matches.uid but a blank endpoint"
@@ -378,6 +453,40 @@ def parse_iteration(value: object) -> date:
     )
 
 
+CH_STATUS_FIELDS = ("uid", "iteration", "removeddate")
+
+
+def read_companies_house_status(path: Path | str):
+    """Read only the three columns of ``CH.all.csv`` this check needs.
+
+    The file is large (hundreds of MB, many columns); parsing just uid,
+    iteration and removeddate gives the same values far faster than reading
+    every column of every row.
+    """
+
+    path = Path(path)
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            header = next(csv.reader(handle), [])
+    except (OSError, UnicodeError) as exc:
+        raise SourceAlignmentInputError(f"Cannot open {path}: {exc}") from exc
+    except csv.Error as exc:
+        raise SourceAlignmentInputError(
+            f"Cannot parse {path} as CSV: {exc}"
+        ) from exc
+    missing = sorted(set(CH_STATUS_FIELDS) - set(header))
+    if missing:
+        raise SourceAlignmentInputError(
+            f"{path} is missing required column(s): " + ", ".join(missing)
+        )
+    try:
+        return read_str_csv(path, usecols=list(CH_STATUS_FIELDS))
+    except (ValueError, UnicodeError) as exc:  # includes pandas ParserError
+        raise SourceAlignmentInputError(
+            f"Cannot parse {path} as CSV: {exc}"
+        ) from exc
+
+
 def active_companies_house_uids(path: Path | str) -> set[str]:
     """Return CH UIDs whose latest authoritative processed row is active.
 
@@ -398,25 +507,38 @@ def active_companies_house_uids(path: Path | str) -> set[str]:
     company look active.
     """
 
+    frame = read_companies_house_status(path)
     latest: Dict[str, tuple[date, bool]] = {}
     latest_monthly_snapshot: date | None = None
-    for row in _rows(path, ("uid", "iteration", "removeddate")):
-        uid = _clean(row["uid"])
+    # The file has millions of rows but only a handful of distinct iteration
+    # labels, so each label is parsed once and remembered.
+    parsed_iterations: Dict[str, tuple[date, bool]] = {}
+    for raw_uid, raw_iteration, raw_removed in _frame_columns(
+        frame, CH_STATUS_FIELDS, path
+    ):
+        uid = _clean(raw_uid)
         if not uid.startswith("GB-COH-") or not uid[len("GB-COH-") :]:
             raise SourceAlignmentInputError(
                 f"{path} contains invalid Companies House UID {uid!r}"
             )
-        try:
-            iteration = parse_iteration(row["iteration"])
-        except SourceAlignmentInputError as exc:
-            raise SourceAlignmentInputError(f"{path}: {exc}") from exc
-        if _clean(row["iteration"]).count("/") == 1:
+        parsed = parsed_iterations.get(raw_iteration)
+        if parsed is None:
+            try:
+                parsed = (
+                    parse_iteration(raw_iteration),
+                    _clean(raw_iteration).count("/") == 1,
+                )
+            except SourceAlignmentInputError as exc:
+                raise SourceAlignmentInputError(f"{path}: {exc}") from exc
+            parsed_iterations[raw_iteration] = parsed
+        iteration, is_monthly = parsed
+        if is_monthly:
             if (
                 latest_monthly_snapshot is None
                 or iteration > latest_monthly_snapshot
             ):
                 latest_monthly_snapshot = iteration
-        removed = bool(_clean(row["removeddate"]))
+        removed = bool(_clean(raw_removed))
         previous = latest.get(uid)
         if previous is None or iteration > previous[0]:
             latest[uid] = (iteration, removed)
@@ -525,6 +647,61 @@ def check_source_alignment(
 
     final_spine = load_final_spine(spine)
     absorption_parents = load_absorption_parents(matches, final_spine)
+    return _alignment_report(
+        final_spine,
+        absorption_parents,
+        ccew=ccew,
+        oscr=oscr,
+        ccni=ccni,
+        companies_house=companies_house,
+        ccni_encoding=ccni_encoding,
+    )
+
+
+def check_source_alignment_frames(
+    *,
+    spine_frame,
+    matches_frame,
+    spine: Path | str,
+    matches: Path | str,
+    ccew: Path | str,
+    oscr: Path | str,
+    ccni: Path | str,
+    companies_house: Path | str,
+    ccni_encoding: str = "latin-1",
+) -> SourceAlignmentReport:
+    """The same check with the final spine and matches already in memory.
+
+    *spine_frame* and *matches_frame* are text tables holding what was written
+    to the *spine* and *matches* files (the paths only word error messages).
+    The register snapshots and ``CH.all.csv`` are still read from disk.
+    """
+
+    final_spine = final_spine_from_frame(spine_frame, spine)
+    absorption_parents = absorption_parents_from_frame(
+        matches_frame, matches, final_spine
+    )
+    return _alignment_report(
+        final_spine,
+        absorption_parents,
+        ccew=ccew,
+        oscr=oscr,
+        ccni=ccni,
+        companies_house=companies_house,
+        ccni_encoding=ccni_encoding,
+    )
+
+
+def _alignment_report(
+    final_spine: Mapping[str, str],
+    absorption_parents: Mapping[str, str],
+    *,
+    ccew: Path | str,
+    oscr: Path | str,
+    ccni: Path | str,
+    companies_house: Path | str,
+    ccni_encoding: str,
+) -> SourceAlignmentReport:
     sources = (
         ("CCEW", active_ccew_uids(ccew)),
         ("OSCR", active_oscr_uids(oscr)),

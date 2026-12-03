@@ -454,3 +454,27 @@ def test_match_type_lists_cannot_drift():
     assert set(MATCHTYPE_ORDER) == set(MATCH_TYPES)
     assert len(MATCHTYPE_ORDER) == len(set(MATCHTYPE_ORDER))
 
+
+
+def test_validate_release_frames_agrees_with_the_file_based_check(tmp_path):
+    from spine.release import validate_release_frames
+    from spine.release_io import read_str_csv
+
+    data_dir = make_valid_release(tmp_path)
+    frames = {name: read_str_csv(data_dir / name) for name in CSV_HEADERS}
+
+    assert validate_release_frames(data_dir, frames) == validate_release(data_dir)
+
+    # the same faults are reported, against the same logical row numbers
+    spine_rows = read_csv_rows(data_dir / SPINE_FILENAME)
+    spine_rows[2][10] = "Charity"  # is_cic True but cso_type not CIC
+    write_csv(data_dir / SPINE_FILENAME, spine_rows[0], spine_rows[1:])
+    frames[SPINE_FILENAME] = read_str_csv(data_dir / SPINE_FILENAME)
+    with pytest.raises(ReleaseValidationError) as from_files:
+        validate_release(data_dir)
+    with pytest.raises(ReleaseValidationError) as from_frames:
+        validate_release_frames(data_dir, frames)
+    assert from_frames.value.errors == from_files.value.errors
+
+    with pytest.raises(ReleaseValidationError, match="no in-memory table"):
+        validate_release_frames(data_dir, {})

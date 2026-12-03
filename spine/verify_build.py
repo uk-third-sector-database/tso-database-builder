@@ -1,6 +1,7 @@
 #verify_build.py
 
 import pandas as pd
+from pandas._libs.parsers import STR_NA_VALUES
 
 
 class RepresentationError(RuntimeError):
@@ -30,9 +31,9 @@ def _nonblank_uids(values):
     }
 
 
-def verify_representation(infiles,ofile_basename):
+def _input_uids(infiles):
+    """Every UID in the build inputs, ignoring the two care registers."""
 
-    ofile_basename = str(ofile_basename)
     infile_uids = set()
     for csvfile in infiles:
         # find all uids in infiles, excepting CIS and CQC
@@ -43,16 +44,32 @@ def verify_representation(infiles,ofile_basename):
         uids = _nonblank_uids(df['uid'])
         infile_uids.update(uids)
         print(f'\tinfile {csvfile} has {len(uids)} (ignoring any CIS and CQC)')
-        
+    return infile_uids
+
+
+def text_uid_column(values):
+    """Prepare a text UID column (read with spine.release_io, where blanks
+    are '' and nothing is missing) so it is treated exactly as the file-based
+    check treats it: pandas' default reader regards strings such as 'NA' or
+    'null' as missing, so they are dropped here too."""
+
+    return values.where(~values.isin(STR_NA_VALUES))
+
+
+def verify_representation_frames(infiles, output_uid_columns):
+    """Check the build inputs against UID columns already held in memory.
+
+    ``output_uid_columns`` is an iterable of pandas Series: the spine's uid
+    column and the matches file's orgA_uid and orgB_uid columns.
+    """
+
+    infile_uids = _input_uids(infiles)
+
     print(f'\n\nTotal unique uids in all infiles = {len(infile_uids)} \n\n')
 
     spine_uids = set()
-    for csv,fields in [(ofile_basename+'.spine.csv',['uid']),
-                        (ofile_basename+'.matches.csv',['orgA_uid','orgB_uid'])]:
-        # find all uids in spine
-        df = pd.read_csv(csv,usecols=fields)
-        for f in fields:
-            spine_uids.update(_nonblank_uids(df[f]))
+    for column in output_uid_columns:
+        spine_uids.update(_nonblank_uids(column))
 
     print(f'\n\nUnique uids in spine and matches files = {len(spine_uids)}\n\n')
 
@@ -64,3 +81,20 @@ def verify_representation(infiles,ofile_basename):
     if diff:
         raise RepresentationError(diff)
     return diff
+
+
+def _output_uid_columns(ofile_basename):
+    """Lazily read the UID columns of the built spine and matches files."""
+
+    for csv,fields in [(ofile_basename+'.spine.csv',['uid']),
+                        (ofile_basename+'.matches.csv',['orgA_uid','orgB_uid'])]:
+        df = pd.read_csv(csv,usecols=fields)
+        for f in fields:
+            yield df[f]
+
+
+def verify_representation(infiles,ofile_basename):
+    """File-based wrapper: reads the built spine and matches UID columns."""
+
+    return verify_representation_frames(
+        infiles, _output_uid_columns(str(ofile_basename)))

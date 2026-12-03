@@ -33,6 +33,8 @@ cso_subtype (15 categories):
 import numpy as np
 import pandas as pd
 
+from spine.release_io import read_sic, read_spine_for_classification, write_spine
+
 
 def add_cso_type(spine: pd.DataFrame) -> pd.DataFrame:
     """Add cso_type column using vectorized conditions."""
@@ -221,29 +223,13 @@ def prepare_primary_sic(sic_raw: pd.DataFrame) -> pd.DataFrame:
     ]
 
 
-def add_cso_type_to_spine(spine_path: str, sic_path: str, out_path: str = None) -> None:
-    """Read the built spine and SIC codes file, append cso_type and
-    cso_subtype, and write the result.
+def classify_spine(spine: pd.DataFrame, sic_raw: pd.DataFrame) -> pd.DataFrame:
+    """Append cso_type and cso_subtype to a spine table held in memory.
 
-    If out_path is not given the spine file is rewritten in place, which
-    is how the published release was produced.
+    ``spine`` is the built spine as read by
+    ``release_io.read_spine_for_classification``; ``sic_raw`` is the SIC
+    lookup as read by ``release_io.read_sic``. Returns the classified table.
     """
-    if out_path is None:
-        out_path = spine_path
-
-    print("Loading spine...")
-    spine = pd.read_csv(spine_path, low_memory=False)
-    print(f"  {len(spine):,} rows, {len(spine.columns)} columns")
-
-    print("Loading SIC codes...")
-    sic_raw = pd.read_csv(
-        sic_path,
-        low_memory=False,
-        dtype={"uid": str, "SIC": str},
-        keep_default_na=False,
-    )
-    print(f"  {len(sic_raw):,} rows")
-
     # Extract the first five-digit SIC-2007 code per uid. Legacy four-digit
     # codes are retained in the lookup but are not valid inputs to these rules.
     sic_primary = prepare_primary_sic(sic_raw)
@@ -263,8 +249,33 @@ def add_cso_type_to_spine(spine_path: str, sic_path: str, out_path: str = None) 
     print(spine["cso_type"].value_counts().sort_index())
     print(f"\ncso_subtype distribution:")
     print(spine["cso_subtype"].value_counts().sort_index())
+    return spine
 
-    # Write back
+
+def write_classified_spine(spine: pd.DataFrame, out_path: str) -> None:
+    """Write the classified spine (same writer whichever command calls it)."""
     print(f"\nWriting {len(spine):,} rows to {out_path}...")
-    spine.to_csv(out_path, index=False)
+    write_spine(spine, out_path)
     print("Done.")
+
+
+def add_cso_type_to_spine(spine_path: str, sic_path: str, out_path: str = None) -> None:
+    """Read the built spine and SIC codes file, append cso_type and
+    cso_subtype, and write the result.
+
+    If out_path is not given the spine file is rewritten in place, which
+    is how the published release was produced.
+    """
+    if out_path is None:
+        out_path = spine_path
+
+    print("Loading spine...")
+    spine = read_spine_for_classification(spine_path)
+    print(f"  {len(spine):,} rows, {len(spine.columns)} columns")
+
+    print("Loading SIC codes...")
+    sic_raw = read_sic(sic_path)
+    print(f"  {len(sic_raw):,} rows")
+
+    spine = classify_spine(spine, sic_raw)
+    write_classified_spine(spine, out_path)

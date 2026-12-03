@@ -25,17 +25,17 @@ Run AFTER build-spine, BEFORE packaging a release:
         <prior_release>/TSCS_spine.supplementary.csv
 '''
 
-import csv
 import os
-import tempfile
 
-
-def read_csv_rows(filename):
-    '''Returns (header, rows) with rows as lists of field values.'''
-    with open(filename, newline='', encoding='utf-8-sig') as f:
-        reader = csv.reader(f)
-        header = next(reader)
-        return header, [row for row in reader if row]
+from spine.release_io import (
+    frame_rows,
+    read_csv_rows,  # noqa: F401 - re-exported; older callers import it from here
+    read_matches,
+    read_spine,
+    read_supplementary,
+    rows_frame,
+    write_rows_to_temp,
+)
 
 
 def merge_supplementary_rows(base_header, base_rows, prior_header, prior_rows,
@@ -88,33 +88,41 @@ def merge_supplementary_rows(base_header, base_rows, prior_header, prior_rows,
     return merged, counts
 
 
-def release_uid_universe(built_spine_csv, built_matches_csv):
+def release_uid_universe_frames(spine_uids, matches):
     '''Every uid the built release knows: spine uids plus the uid, orgA_uid
-    and orgB_uid columns of the matches file (absorbed organisations keep
-    their own uid in the supplementary file, linked via matches).'''
-    with open(built_spine_csv, newline='', encoding='utf-8-sig') as f:
-        reader = csv.reader(f)
-        next(reader)
-        uids = {row[0] for row in reader if row}
-    with open(built_matches_csv, newline='', encoding='utf-8-sig') as f:
-        for row in csv.DictReader(f):
-            uids.update((row['uid'], row['orgA_uid'], row['orgB_uid']))
+    and orgB_uid columns of the matches table (absorbed organisations keep
+    their own uid in the supplementary file, linked via matches).
+    spine_uids is the spine's first column as text; matches is a text table.'''
+    uids = set(spine_uids)
+    for column in ('uid', 'orgA_uid', 'orgB_uid'):
+        uids.update(matches[column])
     uids.discard('')
     return uids
 
 
-def seed_supplementary(built_supplementary_csv, built_spine_csv,
-                       built_matches_csv, prior_supplementary_csv):
-    '''Reads the four files, merges, and atomically replaces the built
-    supplementary file, keeping the original as <name>.preseed.csv.'''
+def release_uid_universe(built_spine_csv, built_matches_csv):
+    '''File-based wrapper around release_uid_universe_frames.'''
+    spine_uids = read_spine(built_spine_csv, usecols=[0]).iloc[:, 0]
+    matches = read_matches(built_matches_csv,
+                           usecols=['uid', 'orgA_uid', 'orgB_uid'])
+    return release_uid_universe_frames(spine_uids, matches)
 
-    release_uids = release_uid_universe(built_spine_csv, built_matches_csv)
 
-    base_header, base_rows = read_csv_rows(built_supplementary_csv)
-    prior_header, prior_rows = read_csv_rows(prior_supplementary_csv)
-
+def seed_supplementary_frames(built_supplementary, prior_supplementary,
+                              release_uids):
+    '''In-memory step: takes the built and prior supplementary text tables
+    and the release's uid universe; returns (merged_table, counts).'''
+    base_header, base_rows = frame_rows(built_supplementary)
+    prior_header, prior_rows = frame_rows(prior_supplementary)
     merged, counts = merge_supplementary_rows(
         base_header, base_rows, prior_header, prior_rows, release_uids)
+    return rows_frame(base_header, merged), counts
+
+
+def write_seeded_supplementary(built_supplementary_csv, merged, counts):
+    '''Atomically replaces the built supplementary file with the merged
+    table, keeping the original as <name>.preseed.csv.'''
+    header, rows = frame_rows(merged)
 
     backup = built_supplementary_csv.replace('.csv', '.preseed.csv')
     if os.path.exists(backup):
@@ -122,13 +130,8 @@ def seed_supplementary(built_supplementary_csv, built_spine_csv,
             'seed-supplementary: backup %s already exists - this file appears '
             'to have been seeded already. Remove the backup to re-run.' % backup)
 
-    out_dir = os.path.dirname(os.path.abspath(built_supplementary_csv))
-    fd, tmp_path = tempfile.mkstemp(suffix='.csv', dir=out_dir)
+    tmp_path = write_rows_to_temp(built_supplementary_csv, header, rows)
     try:
-        with os.fdopen(fd, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow(base_header)
-            writer.writerows(merged)
         os.replace(built_supplementary_csv, backup)
         os.replace(tmp_path, built_supplementary_csv)
     except BaseException:
@@ -141,5 +144,18 @@ def seed_supplementary(built_supplementary_csv, built_spine_csv,
           '%(org_not_in_release)s organisation no longer represented in the '
           'release).' % counts)
     print('seed-supplementary: wrote %s rows to %s (pre-seed file kept as %s)'
-          % (len(merged), built_supplementary_csv, backup))
+          % (len(rows), built_supplementary_csv, backup))
+
+
+def seed_supplementary(built_supplementary_csv, built_spine_csv,
+                       built_matches_csv, prior_supplementary_csv):
+    '''Reads the four files, merges, and atomically replaces the built
+    supplementary file, keeping the original as <name>.preseed.csv.'''
+
+    release_uids = release_uid_universe(built_spine_csv, built_matches_csv)
+    merged, counts = seed_supplementary_frames(
+        read_supplementary(built_supplementary_csv),
+        read_supplementary(prior_supplementary_csv),
+        release_uids)
+    write_seeded_supplementary(built_supplementary_csv, merged, counts)
     return counts

@@ -23,6 +23,11 @@ from collections import Counter
 
 import pandas as pd
 
+try:  # run as "python -m spine.compare_releases" or imported as a package
+    from spine.release_io import read_str_csv
+except ImportError:  # run as "python spine/compare_releases.py" (RUNBOOK usage)
+    from release_io import read_str_csv
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -81,8 +86,6 @@ MATCH_COLS = [
     "match_type",
 ]
 
-NEW_MATCH_TYPES = ["name - ni charity", "merge via bridge"]
-
 BRIDGE_TYPE = "merge via bridge"
 
 SAMPLE_ROWS = 30
@@ -98,16 +101,7 @@ def read_release_csv(directory, filename, usecols=None):
     path = os.path.join(directory, filename)
     if not os.path.isfile(path):
         raise SystemExit("Missing release file: %s" % path)
-    frame = pd.read_csv(
-        path,
-        dtype=str,
-        keep_default_na=False,
-        na_values=[],
-        usecols=usecols,
-        low_memory=False,
-    )
-    frame.columns = [str(c) for c in frame.columns]
-    return frame
+    return read_str_csv(path, usecols=usecols)
 
 
 def load_release(directory):
@@ -532,6 +526,18 @@ def _bridge_merges(prior, new, added_frame, out_dir):
     return "\n".join(text), out
 
 
+def new_match_types(prior_matches, new_matches):
+    """Match types present in the new release's matches file but absent from
+    the prior release's, in alphabetical order.
+
+    Derived from the two files themselves. (This used to be a fixed list
+    written for one release, which went stale: it kept naming types that
+    already existed and missed the genuinely new one.)
+    """
+    prior_types = set(prior_matches["match_type"])
+    return sorted(set(new_matches["match_type"]) - prior_types)
+
+
 def section_match_rows(prior, new, out_dir):
     """Whole-row added/removed match rows, split by match_type and uid prefix."""
     prior_counts = row_key_counts(prior["matches"], MATCH_COLS)
@@ -585,22 +591,25 @@ def section_match_rows(prior, new, out_dir):
 
     lines.append("### New match types introduced by this release")
     lines.append("")
-    prior_types = set(prior["matches"]["match_type"])
-    lines.append("| match_type | rows in new | present in prior? |")
-    lines.append("| --- | ---: | --- |")
+    lines.append("Match types found in the new release's matches file but not in the prior release's.")
+    lines.append("")
+    new_types = new_match_types(prior["matches"], new["matches"])
     new_type_counts = Counter(new["matches"]["match_type"])
-    for mtype in NEW_MATCH_TYPES:
-        lines.append(
-            "| %s | %s | %s |" % (mtype, fmt_int(new_type_counts.get(mtype, 0)), "yes" if mtype in prior_types else "no")
-        )
+    if new_types:
+        lines.append("| match_type | rows in new |")
+        lines.append("| --- | ---: |")
+        for mtype in new_types:
+            lines.append("| %s | %s |" % (mtype, fmt_int(new_type_counts[mtype])))
+    else:
+        lines.append("None: every match type in the new release was already present in the prior release.")
     lines.append("")
 
     lines.append("### Pre-existing match types: rows added / removed")
     lines.append("")
     lines.append("Rows carrying a match_type that already existed in the prior release, but whose row content is new.")
     lines.append("")
-    pre_added = added[~added["match_type"].isin(NEW_MATCH_TYPES)] if len(added) else added
-    pre_removed = removed[~removed["match_type"].isin(NEW_MATCH_TYPES)] if len(removed) else removed
+    pre_added = added[~added["match_type"].isin(new_types)] if len(added) else added
+    pre_removed = removed[~removed["match_type"].isin(new_types)] if len(removed) else removed
     lines.append(
         "Pre-existing-type rows added: **%s**; removed: **%s**" % (fmt_int(len(pre_added)), fmt_int(len(pre_removed)))
     )
