@@ -55,25 +55,6 @@ def process_bulk_download(file,ofile,datahandler):
     if hasattr(data_handler, 'raise_for_unknown_categories'):
         data_handler.raise_for_unknown_categories()
 
-def find_CIC_uids(file,companytype_field,cic_search,encode):
-    print(f'Opening {file} to find CICs, using encoding {encode}')
-    with open(file, 'r', newline='', encoding=encode) as infile:
-        reader = csv.DictReader(infile)
-        CIC_uids = []
-        for row in reader:
-            if row[companytype_field] == cic_search:
-                if companytype_field == 'companycategory':
-                    CIC_uids.append('GB-COH-'+ row['companynumber'])
-                elif companytype_field == 'company_subtype':
-                    CIC_uids.append('GB-COH-'+ row['company_number'])
-                else:
-                    try:
-                        CIC_uids.append('GB-COH-'+ row['CompanyNumber'])
-                    except:
-                        CIC_uids.append('GB-COH-'+ row[' CompanyNumber'])
-
-    return CIC_uids
-
 def main_process(ofilename):
     api_scrape_files = sorted(glob.glob('../raw_data/CompaniesHouse/ch_adv_scrape*csv'))
     #historic_data = '../raw_data/CompaniesHouse/soton14reduced.csv'
@@ -182,49 +163,53 @@ def sic_codes_lookup(ch_file,matches_file,ofile):
 
     ch_data['uid'] = ch_data['uid'].str.strip()
     ch_data['_row_order'] = range(len(ch_data))
-    ch_data['_iteration_rank'] = ch_data['iteration'].map(iteration_rank)
+    # The iteration tag takes only a handful of distinct values (one per
+    # source snapshot), so rank each distinct tag once and look the result up
+    # rather than re-parsing the tag on every row.
+    rank_by_tag = {tag: iteration_rank(tag) for tag in ch_data['iteration'].unique()}
+    ch_data['_iteration_rank'] = ch_data['iteration'].map(rank_by_tag)
     latest_rank = ch_data.groupby('uid', sort=False)['_iteration_rank'].transform('max')
     latest_rows = ch_data[
         ch_data['uid'].ne('')
         & ch_data['_iteration_rank'].eq(latest_rank)
     ].sort_values('_row_order', kind='stable')
 
-    code_records = []
-    for row in latest_rows.to_dict('records'):
-        source_uid = row['uid']
-        final_uid = match_dict.get(source_uid, source_uid)
-        for token_order, code in enumerate(extract_sic_codes(row['SIC'])):
-            code_records.append({
-                'uid': final_uid,
-                'source_uid': source_uid,
-                'SIC': code,
-                'own_code': source_uid == final_uid,
-                'row_order': row['_row_order'],
-                'token_order': token_order,
-            })
+    # One record per (latest CH row, SIC token), built column-wise.
+    token_lists = [extract_sic_codes(value) for value in latest_rows['SIC'].tolist()]
+    token_counts = [len(tokens) for tokens in token_lists]
+    source_uids = latest_rows['uid'].tolist()
+    row_orders = latest_rows['_row_order'].tolist()
+    code_records = pd.DataFrame({
+        'source_uid': pd.Series(
+            [uid for uid, n in zip(source_uids, token_counts) for _ in range(n)],
+            dtype=object),
+        'SIC': pd.Series(
+            [code for tokens in token_lists for code in tokens], dtype=object),
+        'row_order': pd.Series(
+            [order for order, n in zip(row_orders, token_counts) for _ in range(n)],
+            dtype='int64'),
+        'token_order': pd.Series(
+            [i for n in token_counts for i in range(n)], dtype='int64'),
+    })
+    code_records['uid'] = pd.Series(
+        [match_dict.get(uid, uid) for uid in code_records['source_uid'].tolist()],
+        dtype=object)
+    code_records['inherited'] = code_records['source_uid'].ne(code_records['uid'])
 
     # Group output by final uid. If that uid is itself a Companies House
     # organisation, its own codes precede codes inherited from absorbed CH
     # partners; source/token order is otherwise retained.
-    code_records.sort(key=lambda row: (
-        row['uid'],
-        not row['own_code'],
-        row['row_order'],
-        row['source_uid'],
-        row['token_order'],
-        row['SIC'],
-    ))
+    # (row_order, token_order) is unique per record, so this ordering has no
+    # ties and does not depend on the sorting algorithm.
+    code_records = code_records.sort_values(
+        ['uid', 'inherited', 'row_order', 'source_uid', 'token_order', 'SIC'],
+        kind='stable',
+    )
 
-    seen_pairs = set()
-    output_rows = []
-    for row in code_records:
-        pair = (row['uid'], row['SIC'])
-        if pair in seen_pairs:
-            continue
-        seen_pairs.add(pair)
-        output_rows.append({'uid': row['uid'], 'SIC': row['SIC']})
+    # keep the first occurrence of each uid/code pair
+    output_rows = code_records.drop_duplicates(['uid', 'SIC'], keep='first')
 
-    pd.DataFrame(output_rows, columns=['uid','SIC']).to_csv(ofile,index=False)
+    output_rows[['uid','SIC']].to_csv(ofile,index=False)
 
 
 

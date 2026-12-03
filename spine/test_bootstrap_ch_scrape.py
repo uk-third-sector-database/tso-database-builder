@@ -10,7 +10,7 @@ import os
 import pytest
 
 from acquire.companies_house_api import FIELDNAMES
-from handler.all_companies_house import api_scrape_iteration, find_CIC_uids
+from handler.all_companies_house import api_scrape_iteration
 from handler.base import iter_csv_rows
 from handler.companies_house import CompaniesHouseDataHandler
 from handler.companies_house_API_scrape import CH_APIScrape_DataHandler
@@ -297,15 +297,6 @@ def test_handler_round_trip(bootstrap):
     assert out['GB-COH-00000300']['is_cic'] is True
     assert out['GB-COH-00000300']['SIC'] == '82990, 88990'
     assert out['GB-COH-00000200']['removeddate'] == '15/03/2015'
-
-
-def test_find_cic_uids_reads_the_file(bootstrap):
-    path = bootstrap[2]
-    # exactly the call preprocess-CH makes (Latin-1 and all)
-    uids = find_CIC_uids(path, 'company_subtype', 'community-interest-company',
-                         'Latin-1')
-    assert sorted(uids) == ['GB-COH-00000300', 'GB-COH-00000500',
-                            'GB-COH-00000600']
 
 
 def test_bulk_download_wins_recency_contest(bootstrap):

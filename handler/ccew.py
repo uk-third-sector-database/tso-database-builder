@@ -1,14 +1,22 @@
 
 from datetime import datetime
-import pandas as pd
 
-from .base import DataHandler,fix_dates_set,stable_data_key
+from functools import lru_cache
+
+from .base import DataHandler,fix_dates_set,stable_data_key,cached_strptime
 from .base_definitions import sub_spine_entry_creator,extra_csv_entry_creator
+from .extra_rows import merge_extra_rows as _merge_extra_rows
 nulls = (None, '', [], {}, ())
 
 exclude_filters = {
     "organisationname": ['N/A']
 }
+
+
+@lru_cache(maxsize=200000)
+def _format_dmy(d):
+    '''dd/mm/yyyy text for a date, remembered per distinct date'''
+    return d.strftime('%d/%m/%Y')
 
 
 class CCEWDataHandler(DataHandler):
@@ -28,10 +36,10 @@ class CCEWDataHandler(DataHandler):
         if not datestr:
             return ''
         try:
-            d = datetime.strptime(datestr,'%d%b%Y')
+            d = cached_strptime(datestr,'%d%b%Y')
         except:
             print('error with date',datestr)
-        return d.strftime('%d/%m/%Y')
+        return _format_dmy(d)
 
 
     def find_names(self, row) -> list:
@@ -75,9 +83,9 @@ class CCEWDataHandler(DataHandler):
             return None
         try:
             if len(d)==4:
-                iteration = datetime.strptime(d, "%Y")
+                iteration = cached_strptime(d, "%Y")
             else:
-                iteration = datetime.strptime(d, "%m/%Y")
+                iteration = cached_strptime(d, "%m/%Y")
         except ValueError:
             if d=='Other':
                 iteration = datetime(2000, 1, 1)
@@ -340,80 +348,8 @@ class CCEWDataHandler(DataHandler):
 
 
         def merge_extra_rows(new_extra_rows, extra_rows, key_field="normalisedname"):
-            """
-            Merge extra_rows into new_extra_rows without losing data.
-            Rows are merged if possible, otherwise kept as separate rows.
-            Multiple rows per normalisedname are allowed.
-            """
-
-            def clean(v):
-                if v in ("", None) or pd.isna(v):
-                    return None
-                return str(v).strip()
-
-            def is_compatible(r1, r2):
-                """
-                True if r1 and r2 can be merged without losing or overwriting info.
-                (Shared keys must either match or one must be empty)
-                """
-                for k in sorted(set(r1) | set(r2)):
-                    v1 = clean(r1.get(k))
-                    v2 = clean(r2.get(k))
-
-                    if v1 is not None and v2 is not None and v1 != v2:
-                        return False
-                return True
-
-            def merged_row(r1, r2):
-                """
-                Merge two compatible rows, preferring non-empty values.
-                """
-                merged = {}
-
-                for k in sorted(set(r1) | set(r2)):
-                    v1 = clean(r1.get(k))
-                    v2 = clean(r2.get(k))
-
-                    merged[k] = v1 if v1 is not None else v2 if v2 is not None else ""
-
-                return merged
-
-            # Work on a copy so we don't mutate external list
-            result = list(new_extra_rows)
-
-            for e in extra_rows:
-                if not any(clean(v) for v in e.values()):
-                    continue
-                
-                normalisedname = e.get(key_field)
-                if not normalisedname:
-                    # No normalisedname → just append
-                    result.append(e)
-                    continue
-
-                placed = False
-
-                for i, r in enumerate(result):
-                    if r.get(key_field) != normalisedname:
-                        continue
-
-                    if is_compatible(r, e):
-                        new_r = merged_row(r, e)
-
-                        #if new_r != r:
-                        #    print(f"\nMERGED for {normalisedname}")
-                        #    print(f"OLD: {r}")
-                        #    print(f"NEW: {new_r}")
-
-                        result[i] = new_r
-                        placed = True
-                        break
-
-                if not placed:
-                    #print(f"\nNEW ROW for {normalisedname}: {e}")
-                    result.append(e)
-
-            return result
+            '''shared implementation in handler/extra_rows.py; CCEW merges rows that share a normalisedname'''
+            return _merge_extra_rows(new_extra_rows, extra_rows, key_field)
 
         def check_for_old_data(subspine:dict,datarows:list[dict]):
             '''Called if umbrella row AND removed: find datafields from datarows
