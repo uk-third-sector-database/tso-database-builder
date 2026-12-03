@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Rebuild the spine from already-preprocessed register files (steps 4-10 of the
-# build recipe, then the two release checks). Steps 1-3 (preprocessing) are NOT
-# run here: the *.all.csv files and oscr.linkage.csv in the raw-data directory
-# are read as they stand, and nothing is written to that directory.
+# Rebuild the spine from already-preprocessed register files: step 4 (source
+# sub-spines), step 5 (linking) and step 6 (`cli.py post-build`, which runs
+# everything after linking in one go: input check, SIC lookup, classification,
+# carry-forward of historical values, echo suppression, the publish filter and
+# the two release checks). Steps 1-3 (preprocessing) are NOT run here: the
+# *.all.csv files and oscr.linkage.csv in the raw-data directory are read as
+# they stand, and nothing is written to that directory.
 set -Eeuo pipefail
 
 usage() {
@@ -15,17 +18,21 @@ Usage:
   --code-dir       builder code to run (the directory holding cli.py)
   --raw-dir        directory holding the preprocessed *.all.csv files (read only)
   --prior-release  directory holding the prior TSCS_spine.supplementary.csv and
-                   TSCS_spine.matches.csv (used by steps 9 and 10)
+                   TSCS_spine.matches.csv (used by step 6)
   --out            new staging directory; must not already exist
   --ccew-current, --oscr-current, --ccni-current
                    current charity-register snapshots for the source-alignment check
   --jobs N         how many of step 4's ten process-source calls run at once
                    (default 1). Every other step runs alone, in order.
   --from-step N    resume an earlier run in an existing --out, starting at step N
-                   (4-10; 11 = validate-release; 12 = source alignment). Default 4.
+                   (4 = sub-spines, 5 = linking, 6 = post-build). Default 4.
+                   Step 6 rewrites the step 5 files in place, so it can only be
+                   run once on them: to repeat it, resume from step 5.
 
-Writes <out>/timings.tsv (wall-clock seconds per step) and <out>/rebuild.log
-(full output). Stops at the first failing step.
+Writes <out>/timings.tsv (wall-clock seconds per step; step 6 also gets one
+line per part, 6.1 to 6.8) and <out>/rebuild.log (full output). Step 6 saves
+its two check reports as <out>/release-validation.txt and
+<out>/source-alignment.txt. Stops at the first failing step.
 
 The builder code reads some files through the fixed relative path ../raw_data
 (relative to --code-dir), so <code-dir>/../raw_data must be the same directory
@@ -65,8 +72,8 @@ do
     [[ -n "${!required}" ]] || { usage >&2; die "missing required argument ($required)"; }
 done
 [[ "$JOBS" =~ ^[1-9][0-9]*$ ]] || die "--jobs must be a positive whole number: $JOBS"
-[[ "$FROM_STEP" =~ ^[0-9]+$ ]] && (( FROM_STEP >= 4 && FROM_STEP <= 12 )) \
-    || die "--from-step must be between 4 and 12: $FROM_STEP"
+[[ "$FROM_STEP" =~ ^[0-9]+$ ]] && (( FROM_STEP >= 4 && FROM_STEP <= 6 )) \
+    || die "--from-step must be between 4 and 6: $FROM_STEP"
 
 # Absolute path in a form both bash and a Windows python.exe accept.
 abs_path() {
@@ -254,6 +261,52 @@ run_step_4() {
     (( status == 0 )) || fail 4 "process-source $failed" "$status"
 }
 
+# Step 6: everything after linking, as one command. It reads each large file
+# once and passes the tables between its parts in memory. It announces each of
+# its eight parts with a line "post-build N/8: ..."; those lines are used here
+# to record a wall-clock time per part (steps 6.1 to 6.8) as well as the total.
+# PYTHONUNBUFFERED makes Python print each line as it is produced, so the
+# part times are accurate and the log stays in order.
+run_post_build() {
+    local step=6 label="post-build (checks, SIC lookup, classification, carry-forward, echo suppression, publish filter, release validation, source alignment)"
+    if (( step < FROM_STEP )); then
+        return 0
+    fi
+    say "Step $step: $label"
+    local start status=0
+    start="$(now_ms)"
+    PYTHONUNBUFFERED=1 "$PYTHON_BIN" cli.py post-build "${SPINE_INPUTS[@]}" \
+        -o "$OUTPUT_BASE" \
+        --ch-all "$RAW_DIR/CH.all.csv" \
+        --prior-release-dir "$PRIOR_RELEASE_DIR" \
+        --ccew "$CCEW_CURRENT_CSV" \
+        --oscr "$OSCR_CURRENT_CSV" \
+        --ccni "$CCNI_CURRENT_CSV" \
+        --validation-report "$OUTPUT_DIR/release-validation.txt" \
+        --alignment-report "$OUTPUT_DIR/source-alignment.txt" \
+        2>&1 | tee -a "$LOG_FILE" | {
+            part="" part_label="" part_start="$start" line=""
+            while IFS= read -r line; do
+                printf '%s\n' "$line"
+                if [[ "$line" =~ ^post-build\ ([0-9]+)/[0-9]+:\ (.*)$ ]]; then
+                    if [[ -n "$part" ]]; then
+                        record "$step.$part" "$part_label" "$(elapsed_s "$part_start")" "0"
+                    fi
+                    part="${BASH_REMATCH[1]}"
+                    part_label="${BASH_REMATCH[2]%$'\r'}"
+                    part_start="$(now_ms)"
+                fi
+            done
+            # The last part announced is the one that finished or failed; its
+            # own outcome is the exit status recorded on the step 6 line.
+            if [[ -n "$part" ]]; then
+                record "$step.$part" "$part_label (last part reached)" "$(elapsed_s "$part_start")" "-"
+            fi
+        } || status=$?
+    record "$step" "$label" "$(elapsed_s "$start")" "$status"
+    (( status == 0 )) || fail "$step" "$label" "$status"
+}
+
 say "Rebuild from preprocessed files: code=$CODE_DIR raw=$RAW_DIR prior=$PRIOR_RELEASE_DIR out=$OUTPUT_DIR jobs=$JOBS from-step=$FROM_STEP python=$PYTHON_BIN"
 TOTAL_START="$(now_ms)"
 
@@ -262,43 +315,7 @@ run_step_4
 run_step 5 "link sources in the method-defining precedence order" "$OUTPUT_DIR/build_spine.out" \
     "$PYTHON_BIN" cli.py build-spine "${SPINE_INPUTS[@]}" -o "$OUTPUT_BASE"
 
-run_step 6 "verify every input UID is represented" "" \
-    "$PYTHON_BIN" cli.py check-spine "${SPINE_INPUTS[@]}" -o "$OUTPUT_BASE"
-
-run_step 7 "build the SIC-code lookup" "" \
-    "$PYTHON_BIN" cli.py build-sic-codes-list \
-    "$RAW_DIR/CH.all.csv" \
-    "$OUTPUT_BASE.matches.csv" \
-    "$OUTPUT_BASE.SIC_codes.csv"
-
-run_step 8 "add civil-society classifications" "" \
-    "$PYTHON_BIN" cli.py add-cso-type \
-    "$OUTPUT_BASE.spine.csv" \
-    "$OUTPUT_BASE.SIC_codes.csv"
-
-run_step 9 "carry forward historical supplementary values" "" \
-    "$PYTHON_BIN" cli.py seed-supplementary \
-    "$OUTPUT_BASE.supplementary.csv" \
-    "$OUTPUT_BASE.spine.csv" \
-    "$OUTPUT_BASE.matches.csv" \
-    "$PRIOR_RELEASE_DIR/TSCS_spine.supplementary.csv"
-
-run_step 10 "suppress bootstrap-echo match rows" "" \
-    "$PYTHON_BIN" cli.py suppress-echo-matches \
-    "$OUTPUT_BASE.matches.csv" \
-    "$PRIOR_RELEASE_DIR/TSCS_spine.matches.csv"
-
-run_step 11 "release validation" "$OUTPUT_DIR/release-validation.txt" \
-    "$PYTHON_BIN" cli.py validate-release "$OUTPUT_DIR"
-
-run_step 12 "population source-alignment validation" "$OUTPUT_DIR/source-alignment.txt" \
-    "$PYTHON_BIN" -m spine.source_alignment \
-    --spine "$OUTPUT_BASE.spine.csv" \
-    --matches "$OUTPUT_BASE.matches.csv" \
-    --ccew "$CCEW_CURRENT_CSV" \
-    --oscr "$OSCR_CURRENT_CSV" \
-    --ccni "$CCNI_CURRENT_CSV" \
-    --companies-house "$RAW_DIR/CH.all.csv"
+run_post_build
 
 record "all" "total (from step $FROM_STEP)" "$(elapsed_s "$TOTAL_START")" "0"
 say "SUCCESS: validated build staged in $OUTPUT_DIR"

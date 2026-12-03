@@ -21,7 +21,9 @@ interpreter; by default it uses .tso/Scripts/python.exe when present, otherwise
 python3.
 
 Steps 1-3 (preprocessing) run side by side, because each reads and writes only
-its own register's files. Steps 4-10 and the two release checks are run by
+its own register's files. Everything after that - the source sub-spines,
+linking, and `cli.py post-build` (classification, carry-forward, echo
+suppression, the publish filter and the two release checks) - is run by
 rebuild_from_preprocessed.sh, which also writes OUTPUT_DIR/rebuild.log and
 OUTPUT_DIR/timings.tsv. Set SPINE_JOBS to let that many of step 4's ten
 process-source calls run at once (default 1).
@@ -140,11 +142,12 @@ for i in "${!PREPROCESS_PIDS[@]}"; do
     fi
 done
 if (( preprocess_status != 0 )); then
-    echo "ERROR: preprocessing failed; steps 4-10 were not run." >&2
+    echo "ERROR: preprocessing failed; the later steps were not run." >&2
     exit "$preprocess_status"
 fi
 
-# Steps 4-10 and both release checks: one shared step list, kept in
+# Sub-spines, linking and post-build (which includes the publish filter and
+# both release checks): one shared step list, kept in
 # rebuild_from_preprocessed.sh (it creates OUTPUT_DIR).
 bash "$SCRIPT_DIR/rebuild_from_preprocessed.sh" \
     --code-dir "$SCRIPT_DIR" \

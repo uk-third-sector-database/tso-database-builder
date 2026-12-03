@@ -284,13 +284,20 @@ def build_sic_codes_list(ch_prepared_file,spine_matches_file,ofile):
 @click.argument('sic_csv')
 @click.option("-o", "outfile", default=None,
               help="Output path. If omitted the spine CSV is rewritten in place (as in the published release).")
-def add_cso_type(spine_csv, sic_csv, outfile):
+@click.option("--matches", "matches_csv", default=None,
+              help="The built matches CSV (which records are linked to each main record). "
+                   "Default: <base>.matches.csv beside a spine named <base>.spine.csv.")
+def add_cso_type(spine_csv, sic_csv, outfile, matches_csv):
     """
     Append the cso_type and cso_subtype classification columns to a built
-    spine CSV, using the SIC codes lookup. This is the final step of the
-    build and must run after build-sic-codes-list.
+    spine CSV, using the SIC codes lookup and the matches file (a main
+    record is classified on the registers of every record linked to it).
+    Must run after build-sic-codes-list.
     """
-    add_cso_type_to_spine(spine_csv, sic_csv, outfile)
+    try:
+        add_cso_type_to_spine(spine_csv, sic_csv, outfile, matches_csv)
+    except (FileNotFoundError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
 
 
 def _write_console_report(path, text):
@@ -396,7 +403,7 @@ def post_build(infiles, outfile_base, ch_all_csv, prior_release_dir, ccew_csv,
     sic = read_sic(sic_csv)
 
     click.echo("post-build 3/8: add civil-society classifications")
-    spine = classify_spine(spine, sic)
+    spine = classify_spine(spine, sic, matches)
     write_classified_spine(spine, spine_csv)
     # From here on the steps need the spine as its written file reads.
     spine = spine_as_published(spine, spine_csv)

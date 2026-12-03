@@ -11,7 +11,9 @@ from spine.publish_filter import (
     EXCLUDED_HEADER,
     apply_publish_filter,
     find_shelf_batches,
+    format_filter_report,
     publish_filter,
+    register_linked_mains,
     withdrawn_uids_from_files,
 )
 from spine.release import CSV_HEADERS, MATCHES_FILENAME, SIC_FILENAME, \
@@ -33,8 +35,9 @@ def spine_row(uid, name, postcode="AB1 2CD", registered="01/01/2020",
             register, "False", cso_type, subtype]
 
 
-def match_row(uid, org_a, org_b, match_type="ftc"):
-    return [uid, org_a[-8:], "CH", org_a, org_b[-8:], "CH", org_b, match_type]
+def match_row(uid, org_a, org_b, match_type="ftc", source_b="CH"):
+    return [uid, org_a[-8:], "CH", org_a, org_b[-8:], source_b, org_b,
+            match_type]
 
 
 def supp_row(uid, name="OLD NAME"):
@@ -238,6 +241,94 @@ def test_filter_counts_and_review_log():
     assert both["reason"] == "subtype+shelf_batch"
     assert both["batch_id"] in {"SB001", "SB002"} and both["batch_size"] == "5"
     assert log.loc["GB-COH-00000004", "primary_sic"] == ""
+
+
+def linked_example():
+    """Six dormant / property-management companies that differ only in
+    their match rows."""
+    spine_rows = [
+        spine_row("GB-COH-00000021", "CARE HOME LTD",
+                  subtype="Dormant Company"),
+        spine_row("GB-COH-00000022", "ESTATE MANAGEMENT COMPANY LTD",
+                  subtype="Property Management Company"),
+        spine_row("GB-COH-00000023", "TWO COMPANIES LTD",
+                  subtype="Dormant Company"),
+        spine_row("GB-COH-00000024", "NEIGHBOUR LTD",
+                  subtype="Dormant Company"),
+        spine_row("GB-COH-00000025", "UNLINKED LTD",
+                  subtype="Dormant Company"),
+        spine_row("GB-COH-00000026", "BETA SPORTS", subtype="Sports Club"),
+    ]
+    match_rows = [
+        # merged with a record on another register: kept
+        match_row("GB-COH-00000021", "GB-COH-00000021", "GB-CQC-1-21",
+                  "companyid - cqc", source_b="carequalitycommission"),
+        match_row("GB-COH-00000022", "GB-COH-00000022", "GB-COH-00000092",
+                  "companyid - companyid"),
+        match_row("GB-COH-00000022", "GB-COH-00000022", "GB-SHPE-22",
+                  "name - housing", source_b="socialhousingengland"),
+        # merged only with another Companies House record: still removed
+        match_row("GB-COH-00000023", "GB-COH-00000023", "GB-COH-00000093",
+                  "companyid - companyid"),
+        # a blank-uid association with another register is not a merge:
+        # still removed
+        match_row("", "GB-COH-00000024", "GB-CQC-1-24", "name - care",
+                  source_b="carequalitycommission"),
+        match_row("", "GB-COH-00000026", "GB-COH-00000024", "name - care"),
+    ]
+    supp_rows = [supp_row("GB-CQC-1-21"), supp_row("GB-COH-00000092"),
+                 supp_row("GB-COH-00000093"), supp_row("GB-CQC-1-24")]
+    return tables(spine_rows, match_rows, supp_rows)
+
+
+def test_a_record_linked_to_another_register_is_not_removed_for_its_subtype():
+    result = apply_publish_filter(*linked_example())
+
+    assert list(result.spine["uid"]) == [
+        "GB-COH-00000021", "GB-COH-00000022", "GB-COH-00000026"]
+    # the kept records keep the subtype they were given
+    assert list(result.spine["cso_subtype"]) == [
+        "Dormant Company", "Property Management Company", "Sports Club"]
+    assert list(result.excluded["uid"]) == [
+        "GB-COH-00000023", "GB-COH-00000024", "GB-COH-00000025"]
+    # ... and everything linked to them stays in the release
+    assert list(result.matches["uid"]) == ["GB-COH-00000021"] + [
+        "GB-COH-00000022"] * 2
+    assert list(result.supplementary["uid"]) == [
+        "GB-CQC-1-21", "GB-COH-00000092"]
+    counts = result.counts
+    assert counts["spine_removed"] == 3
+    assert counts["subtype_kept_register_linked"] == 2
+    assert counts["subtype_kept_register_linked_by_subtype"] == {
+        "Dormant Company": 1, "Property Management Company": 1}
+    assert ("kept despite subtype, because linked to a record on another "
+            "register: 2 (Dormant Company 1; Property Management Company 1)"
+            ) in format_filter_report(counts)
+
+
+def test_register_linked_mains_needs_a_merge_row_across_two_registers():
+    _, matches, _, _ = linked_example()
+
+    assert register_linked_mains(matches) == {
+        "GB-COH-00000021", "GB-COH-00000022"}
+
+
+def test_the_register_link_exception_never_meets_the_shelf_rule():
+    """The shelf rule needs every member to have no match rows at all, so a
+    record kept for its register link can never be a shelf-batch member: one
+    linked member takes the whole batch out of the shelf rule, and the other
+    members are then judged on subtype alone."""
+    spine_rows = shelf_rows(5, subtype="Dormant Company")
+    linked = spine_rows[0][0]
+    spine, matches, supp, sic = tables(spine_rows, [
+        match_row(linked, linked, "GB-CQC-1-1", "companyid - cqc",
+                  source_b="carequalitycommission")])
+
+    result = apply_publish_filter(spine, matches, supp, sic)
+
+    assert result.counts["shelf_records"] == 0
+    assert list(result.spine["uid"]) == [linked]
+    assert set(result.excluded["reason"]) == {"subtype"}
 
 
 def test_filter_leaves_a_release_with_nothing_to_remove_untouched():

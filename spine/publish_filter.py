@@ -7,6 +7,14 @@ three groups of main records out:
 * cso_subtype "Property Management Company";
 * numbered shelf-company batches (see ``find_shelf_batches``).
 
+One exception to the two subtype rules: a main record that the matches file
+links to a record on ANOTHER register (a row whose ``uid`` is that main
+record and whose two ends come from different registers) is never removed
+for its subtype. Being on a second register - a regulator's list, the
+co-operatives list - is direct evidence that it is a real organisation, so
+it is published with whatever subtype it was given. The shelf-company rule
+needs no such exception: it only ever catches records with no links at all.
+
 This step runs after classification, seeding and echo suppression, i.e. on
 the four tables exactly as an unfiltered release would publish them. Running
 it last means the earlier steps (which compare the build with the prior
@@ -171,6 +179,15 @@ def find_shelf_batches(spine: pd.DataFrame, matches: pd.DataFrame) -> pd.DataFra
     }, columns=columns)
 
 
+def register_linked_mains(matches: pd.DataFrame) -> set:
+    '''Main records linked to a record on another register: the ``uid`` of
+    every matches row that has one and whose two ends come from different
+    registers. (In a row with a ``uid``, end A is the main record itself.)'''
+    rows = matches[(matches["uid"] != "")
+                   & (matches["orgA_source"] != matches["orgB_source"])]
+    return set(rows["uid"])
+
+
 # ---------------------------------------------------------------------------
 # The filter
 # ---------------------------------------------------------------------------
@@ -200,6 +217,9 @@ def apply_publish_filter(spine: pd.DataFrame, matches: pd.DataFrame,
     '''Pure step over the four text tables; nothing is read or written.'''
 
     by_subtype = spine["cso_subtype"].isin(EXCLUDED_SUBTYPES)
+    # kept despite the subtype: linked to a record on another register
+    kept_linked = by_subtype & spine["uid"].isin(register_linked_mains(matches))
+    by_subtype = by_subtype & ~kept_linked
     subtype_uids = set(spine.loc[by_subtype, "uid"])
     batch_members = find_shelf_batches(spine, matches)
     shelf_uids = set(batch_members["uid"])
@@ -269,6 +289,10 @@ def apply_publish_filter(spine: pd.DataFrame, matches: pd.DataFrame,
         "spine_removed_by_subtype":
             {k: int(v) for k, v in
              excluded["cso_subtype"].value_counts().sort_index().items()},
+        "subtype_kept_register_linked": int(kept_linked.sum()),
+        "subtype_kept_register_linked_by_subtype":
+            {k: int(v) for k, v in spine.loc[kept_linked, "cso_subtype"]
+             .value_counts().sort_index().items()},
         "shelf_batches": int(batch_members["batch_id"].nunique()),
         "shelf_records": len(shelf_uids),
         "matches_before": len(matches),
@@ -326,6 +350,10 @@ def format_filter_report(counts) -> str:
             breakdown(counts["spine_removed_by_reason"])),
         "publish-filter: by subtype: %s" % breakdown(
             counts["spine_removed_by_subtype"]),
+        "publish-filter: kept despite subtype, because linked to a record on "
+        "another register: %s (%s)" % (
+            format(counts["subtype_kept_register_linked"], ","),
+            breakdown(counts["subtype_kept_register_linked_by_subtype"])),
         "publish-filter: shelf-company rule caught %s records in %s batches" % (
             format(counts["shelf_records"], ","), counts["shelf_batches"]),
         "publish-filter: matches rows removed %s of %s (%s absorbed into a "

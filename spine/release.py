@@ -29,6 +29,20 @@ GUIDANCE_PDF_FILENAME = "tcss-organisation-register-guidance.pdf"
 LICENCE_FILENAME = "LICENCE.txt"
 TRANSPORT_ZIP_FILENAME = "TSCS_spine.release.zip"
 
+# The publish filter's by-products: the complete build before filtering and
+# the list of main records it removed. prepare-release copies them into an
+# "internal" sub-folder of the release directory so the unfiltered build
+# travels with the release it produced. They are never added to the ZIP and
+# are not part of the public payload.
+INTERNAL_DIRNAME = "internal"
+INTERNAL_FILENAMES: Tuple[str, ...] = (
+    "TSCS_spine.spine.prefilter.csv",
+    "TSCS_spine.matches.prefilter.csv",
+    "TSCS_spine.supplementary.prefilter.csv",
+    "TSCS_spine.SIC_codes.prefilter.csv",
+    "TSCS_spine.excluded.csv",
+)
+
 CSV_HEADERS: Mapping[str, Tuple[str, ...]] = {
     SPINE_FILENAME: (
         "uid",
@@ -100,8 +114,11 @@ CSO_TYPES = frozenset(
     {"Charity", "CIC", "Co-operative / Mutual", "Other"}
 )
 # "Dormant Company" and "Property Management Company" are still assigned by
-# the classification step but are not published: spine.publish_filter removes
-# those records, so a release that contains either value fails validation.
+# the classification step but are normally not published: spine.publish_filter
+# removes those records. Its one exception is a main record that the matches
+# file links to a record on another register; only such a record may carry
+# either value in a release (WITHHELD_CSO_SUBTYPES), anything else fails
+# validation.
 OTHER_CSO_SUBTYPES = frozenset({
     "Housing Association",
     "Education Institution",
@@ -117,6 +134,9 @@ OTHER_CSO_SUBTYPES = frozenset({
 CSO_SUBTYPES = frozenset(
     {"Charity", "CIC", "Co-operative / Mutual"}
 ) | OTHER_CSO_SUBTYPES
+WITHHELD_CSO_SUBTYPES = frozenset(
+    {"Dormant Company", "Property Management Company"}
+)
 SPINE_SOURCE_REGISTERS = frozenset({
     "Charity Commission for England and Wales",
     "Scottish Charity Register",
@@ -223,6 +243,10 @@ class PackageResult:
     payload_files: Tuple[Path, ...]
     transport_zip: Path | None
     validation: ValidationResult
+    # internal (not published) files copied to <output_dir>/internal, and the
+    # names of any that were not found beside the release files
+    internal_files: Tuple[Path, ...] = ()
+    internal_missing: Tuple[str, ...] = ()
 
 
 class _Problems:
@@ -590,6 +614,10 @@ def _validate(
     removed_spine_rows = 0
     blank_spine_names = 0
     removed_before_registered_rows = 0
+    # uid -> (row number, subtype) of "Other" records carrying a normally
+    # withheld subtype; allowed only if the matches file (read next) links
+    # the record to another register.
+    withheld_subtype_rows: Dict[str, Tuple[int, str]] = {}
     for logical_row, row in _release_rows(SPINE_FILENAME):
         rows_by_file[SPINE_FILENAME] += 1
         uid = row["uid"]
@@ -665,6 +693,8 @@ def _validate(
                 f"{SPINE_FILENAME}: logical row {logical_row} has blank "
                 f"cso_subtype"
             )
+        elif cso_type == "Other" and cso_subtype in WITHHELD_CSO_SUBTYPES:
+            withheld_subtype_rows[uid] = (logical_row, row["cso_subtype"])
         elif cso_subtype not in CSO_SUBTYPES:
             problems.add(
                 f"{SPINE_FILENAME}: logical row {logical_row} has "
@@ -695,6 +725,7 @@ def _validate(
         problems.add(failure)
 
     match_endpoints = set()
+    register_linked_uids = set()
     match_keys: Dict[Tuple[str, str, str], int] = {}
     blank_match_references = 0
     for logical_row, row in _release_rows(MATCHES_FILENAME):
@@ -761,6 +792,8 @@ def _validate(
             )
 
         if uid:
+            if row["orgA_source"] != row["orgB_source"]:
+                register_linked_uids.add(uid)
             if uid_valid and uid not in spine_uids:
                 problems.add(
                     f"{MATCHES_FILENAME}: logical row {logical_row} has uid "
@@ -806,6 +839,16 @@ def _validate(
                 )
             else:
                 match_keys[key] = logical_row
+
+    for uid, (logical_row, subtype) in withheld_subtype_rows.items():
+        if uid not in register_linked_uids:
+            problems.add(
+                f"{SPINE_FILENAME}: logical row {logical_row} has "
+                f"cso_subtype {subtype!r}, which is published only for a "
+                f"record the matches file links to another register; "
+                f"expected one of {sorted(CSO_SUBTYPES)!r}"
+            )
+    metrics["withheld_subtype_rows_published"] = len(withheld_subtype_rows)
 
     release_uids = spine_uids | match_endpoints
 
@@ -1060,6 +1103,11 @@ def prepare_release(
 
     *output_dir* must not already exist.  It is populated through a temporary
     sibling and renamed only after every copy (and optional ZIP) succeeds.
+
+    The publish filter's by-products found in *data_dir* (the four
+    ``.prefilter.csv`` files and ``TSCS_spine.excluded.csv``) are copied to
+    ``<output_dir>/internal``.  They are kept for internal use only: they are
+    not payload files and never enter the ZIP.
     """
 
     data_dir = Path(data_dir)
@@ -1143,6 +1191,17 @@ def prepare_release(
                 temporary_dir / TRANSPORT_ZIP_FILENAME, temporary_dir
             )
 
+        # After the ZIP, which in any case names its seven members one by one.
+        internal_present = tuple(
+            name for name in INTERNAL_FILENAMES if (data_dir / name).is_file()
+        )
+        if internal_present:
+            (temporary_dir / INTERNAL_DIRNAME).mkdir()
+            for name in internal_present:
+                shutil.copyfile(
+                    data_dir / name, temporary_dir / INTERNAL_DIRNAME / name
+                )
+
         # Guard the no-overwrite promise against a concurrent creator.
         if output_dir.exists():
             raise ReleasePackagingError(
@@ -1165,6 +1224,13 @@ def prepare_release(
             transport_zip.resolve() if transport_zip is not None else None
         ),
         validation=validation,
+        internal_files=tuple(
+            (output_dir / INTERNAL_DIRNAME / name).resolve()
+            for name in internal_present
+        ),
+        internal_missing=tuple(
+            name for name in INTERNAL_FILENAMES if name not in internal_present
+        ),
     )
 
 
@@ -1182,4 +1248,15 @@ def format_package_report(result: PackageResult) -> str:
         )
     else:
         lines.append("Transport ZIP: not requested")
+    if result.internal_files:
+        lines.append(
+            f"Internal files (not for publication, not in the ZIP), in "
+            f"{INTERNAL_DIRNAME}/:"
+        )
+        lines.extend(f"  {path.name}" for path in result.internal_files)
+    if result.internal_missing:
+        lines.append(
+            "Internal files not found beside the release files (not copied): "
+            + ", ".join(result.internal_missing)
+        )
     return "\n".join(lines)

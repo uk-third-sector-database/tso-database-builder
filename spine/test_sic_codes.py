@@ -8,7 +8,12 @@ from handler.all_companies_house import (
     main_process,
     sic_codes_lookup,
 )
-from spine.add_cso_type import add_cso_type_to_spine, prepare_primary_sic
+from spine.add_cso_type import (
+    MATCH_SOURCE_REGISTERS,
+    add_cso_type_to_spine,
+    group_registers,
+    prepare_primary_sic,
+)
 
 
 def test_extract_sic_codes_keeps_token_order_and_legacy_codes():
@@ -101,6 +106,24 @@ def test_primary_sic_skips_legacy_four_digit_code():
     ]
 
 
+MATCHES_HEADER = ["uid", "orgA_id_in_source", "orgA_source", "orgA_uid",
+                  "orgB_id_in_source", "orgB_source", "orgB_uid", "match_type"]
+
+
+def write_matches(path, rows=()):
+    pd.DataFrame(list(rows), columns=MATCHES_HEADER).to_csv(path, index=False)
+    return path
+
+
+def no_matches(tmp_path):
+    """A matches file with no rows: no main record has anything linked."""
+    return write_matches(tmp_path / "matches.csv")
+
+
+def link(uid, source_a, org_a, source_b, org_b, match_type="ftc"):
+    return [uid, org_a, source_a, org_a, org_b, source_b, org_b, match_type]
+
+
 def test_cso_subtype_uses_first_five_digit_code(tmp_path):
     spine_file = tmp_path / "spine.csv"
     sic_file = tmp_path / "sic.csv"
@@ -119,7 +142,8 @@ def test_cso_subtype_uses_first_five_digit_code(tmp_path):
         {"uid": "GB-COH-1", "SIC": "94910"},
     ]).to_csv(sic_file, index=False)
 
-    add_cso_type_to_spine(spine_file, sic_file, output_file)
+    add_cso_type_to_spine(spine_file, sic_file, output_file,
+                          no_matches(tmp_path))
 
     result = pd.read_csv(output_file)
     assert result.loc[0, "cso_subtype"] == "Religious Organisation"
@@ -142,7 +166,8 @@ def test_cso_subtype_preserves_first_matching_rule(tmp_path):
         {"uid": "GB-COH-1", "SIC": "94910"},
     ]).to_csv(sic_file, index=False)
 
-    add_cso_type_to_spine(spine_file, sic_file, output_file)
+    add_cso_type_to_spine(spine_file, sic_file, output_file,
+                          no_matches(tmp_path))
 
     result = pd.read_csv(output_file)
     assert result.loc[0, "cso_subtype"] == "Education Institution"
@@ -179,7 +204,130 @@ def test_cso_subtype_name_rules_work_without_five_digit_sic(
         {"uid": "GB-COH-1", "SIC": "9491"},
     ]).to_csv(sic_file, index=False)
 
-    add_cso_type_to_spine(spine_file, sic_file, output_file)
+    add_cso_type_to_spine(spine_file, sic_file, output_file,
+                          no_matches(tmp_path))
 
     result = pd.read_csv(output_file)
     assert result.loc[0, "cso_subtype"] == expected
+
+
+# ---------------------------------------------------------------------------
+# classification looks at every record linked to the main record
+# ---------------------------------------------------------------------------
+
+
+def classify_group_example(tmp_path, match_rows, cli_default=False):
+    """Seven Companies House main records, all dormant by SIC code, that
+    differ only in what the matches file links to them."""
+    base = tmp_path / "TSCS_spine"
+    spine_file = str(base) + ".spine.csv"
+    sic_file = str(base) + ".SIC_codes.csv"
+    names = {
+        "GB-COH-1": "Workplace Co-operative Limited",
+        "GB-COH-2": "Town Homes Limited",
+        "GB-COH-3": "Sleepy Limited",
+        "GB-COH-4": "Charity Arm Limited",
+        "GB-COH-5": "Community Interest Venture CIC",
+        "GB-COH-6": "Merged Company Limited",
+        "GB-COH-7": "Friendly Neighbour Limited",
+    }
+    pd.DataFrame([
+        {"uid": uid, "organisationname": name,
+         "source_register": "Companies House",
+         "is_cic": uid == "GB-COH-5"}
+        for uid, name in names.items()
+    ]).to_csv(spine_file, index=False)
+    pd.DataFrame(
+        [{"uid": uid, "SIC": "99999"} for uid in names]
+    ).to_csv(sic_file, index=False)
+    matches_file = write_matches(str(base) + ".matches.csv", match_rows)
+    if cli_default:
+        add_cso_type_to_spine(spine_file, sic_file)
+    else:
+        add_cso_type_to_spine(spine_file, sic_file, None, matches_file)
+    result = pd.read_csv(spine_file).set_index("uid")
+    return result[["cso_type", "cso_subtype"]].apply(tuple, axis=1).to_dict()
+
+
+GROUP_MATCH_ROWS = [
+    # a co-operative absorbed into the company
+    link("GB-COH-1", "CH", "GB-COH-1", "CoOps", "GB-COOP-R1",
+         "companyid - coop mutual"),
+    # a registered housing provider absorbed into the company
+    link("GB-COH-2", "CH", "GB-COH-2", "socialhousingengland", "GB-SHPE-1",
+         "name - housing"),
+    # a charity AND a registered society absorbed: charity comes first
+    link("GB-COH-4", "CH", "GB-COH-4", "mutuals", "GB-MPR-1",
+         "companyid - coop mutual"),
+    link("GB-COH-4", "CH", "GB-COH-4", "OSCR", "GB-SC-SC1", "oscr"),
+    # a CIC stays a CIC whatever is linked to it
+    link("GB-COH-5", "CH", "GB-COH-5", "ccew", "GB-CHC-5", "ftc"),
+    # another Companies House record and a care regulator record: no change
+    link("GB-COH-6", "CH", "GB-COH-6", "CH", "GB-COH-66",
+         "companyid - companyid"),
+    link("GB-COH-6", "CH", "GB-COH-6", "carequalitycommission", "GB-CQC-6",
+         "companyid - cqc"),
+    # a blank-uid row is an association between two separate organisations,
+    # not a merge, so it does not change either one's type
+    link("", "CH", "GB-COH-7", "CoOps", "GB-COOP-R7", "name - housing"),
+    link("", "CH", "GB-COH-7", "scottishhousingregulator", "GB-SHR-7",
+         "name - housing"),
+]
+
+
+def test_classification_uses_the_registers_of_every_linked_record(tmp_path):
+    result = classify_group_example(tmp_path, GROUP_MATCH_ROWS)
+
+    assert result == {
+        "GB-COH-1": ("Co-operative / Mutual", "Co-operative / Mutual"),
+        "GB-COH-2": ("Other", "Housing Association"),
+        "GB-COH-3": ("Other", "Dormant Company"),
+        "GB-COH-4": ("Charity", "Charity"),
+        "GB-COH-5": ("CIC", "CIC"),
+        "GB-COH-6": ("Other", "Dormant Company"),
+        "GB-COH-7": ("Other", "Dormant Company"),
+    }
+
+
+def test_without_links_only_the_main_records_own_register_counts(tmp_path):
+    result = classify_group_example(tmp_path, [])
+
+    assert set(result.values()) - {("CIC", "CIC")} == {
+        ("Other", "Dormant Company")}
+
+
+def test_add_cso_type_finds_the_matches_file_beside_the_spine(tmp_path):
+    result = classify_group_example(tmp_path, GROUP_MATCH_ROWS,
+                                    cli_default=True)
+
+    assert result["GB-COH-1"] == (
+        "Co-operative / Mutual", "Co-operative / Mutual")
+
+
+def test_add_cso_type_stops_when_there_is_no_matches_file(tmp_path):
+    spine_file = tmp_path / "TSCS_spine.spine.csv"
+    sic_file = tmp_path / "TSCS_spine.SIC_codes.csv"
+    pd.DataFrame([{"uid": "GB-COH-1", "organisationname": "A",
+                   "source_register": "Companies House", "is_cic": False}]
+                 ).to_csv(spine_file, index=False)
+    pd.DataFrame([{"uid": "GB-COH-1", "SIC": "99999"}]).to_csv(
+        sic_file, index=False)
+
+    with pytest.raises(FileNotFoundError, match="no matches file"):
+        add_cso_type_to_spine(str(spine_file), str(sic_file))
+    assert "cso_type" not in pd.read_csv(spine_file).columns
+
+
+def test_an_unknown_source_code_in_the_matches_file_stops_the_run():
+    matches = pd.DataFrame(
+        [link("GB-COH-1", "CH", "GB-COH-1", "newregister", "GB-NEW-1")],
+        columns=MATCHES_HEADER, dtype=str)
+
+    with pytest.raises(ValueError, match="newregister"):
+        group_registers(matches)
+
+
+def test_every_source_code_the_release_allows_has_a_register_name():
+    from spine.release import SOURCE_UID_PREFIX
+
+    assert set(MATCH_SOURCE_REGISTERS) == set(SOURCE_UID_PREFIX)
