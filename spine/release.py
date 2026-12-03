@@ -99,10 +99,11 @@ SIC_RE = re.compile(r"^\d{4,5}$")
 CSO_TYPES = frozenset(
     {"Charity", "CIC", "Co-operative / Mutual", "Other"}
 )
+# "Dormant Company" and "Property Management Company" are still assigned by
+# the classification step but are not published: spine.publish_filter removes
+# those records, so a release that contains either value fails validation.
 OTHER_CSO_SUBTYPES = frozenset({
     "Housing Association",
-    "Dormant Company",
-    "Property Management Company",
     "Education Institution",
     "Sports Club",
     "Religious Organisation",
@@ -159,6 +160,22 @@ SOURCE_UID_PREFIX: Mapping[str, str] = {
 }
 
 MAX_REPORTED_ERRORS = 100
+
+# Known-case checks: a short list of organisations whose presence (or absence)
+# as a main record has been confirmed by hand. validate-release checks every
+# release against it. Set to None to skip the check.
+KNOWN_CASES_PATH: Path | None = (
+    Path(__file__).resolve().parent / "checks" / "known_cases.csv"
+)
+KNOWN_CASES_HEADER = (
+    "uid",
+    "expected_present",
+    "expected_name",
+    "expected_postcode",
+    "note",
+)
+_YES = frozenset({"yes", "y", "true", "1"})
+_NO = frozenset({"no", "n", "false", "0"})
 
 
 class ReleaseValidationError(ValueError):
@@ -306,6 +323,89 @@ def _frame_rows(
         frame.itertuples(index=False, name=None), start=2
     ):
         yield logical_row, dict(zip(expected_header, values))
+
+
+def _squash(value: str) -> str:
+    """Compare names and postcodes ignoring case and spacing differences."""
+
+    return " ".join(value.upper().split())
+
+
+def load_known_cases(path: Path | str) -> List[Dict[str, str]]:
+    """Read the known-case list; raises ValueError if it is not usable."""
+
+    path = Path(path)
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if tuple(reader.fieldnames or ()) != KNOWN_CASES_HEADER:
+            raise ValueError(
+                f"{path}: expected columns {list(KNOWN_CASES_HEADER)!r}, "
+                f"found {reader.fieldnames!r}"
+            )
+        cases = []
+        for line, row in enumerate(reader, start=2):
+            case = {key: (row[key] or "").strip() for key in KNOWN_CASES_HEADER}
+            flag = case["expected_present"].lower()
+            if not case["uid"] or flag not in _YES | _NO:
+                raise ValueError(
+                    f"{path}: line {line} needs a uid and an "
+                    f"expected_present of yes or no"
+                )
+            case["expected_present"] = "yes" if flag in _YES else "no"
+            cases.append(case)
+    return cases
+
+
+def check_known_cases(
+    cases: Sequence[Mapping[str, str]],
+    spine_records: Mapping[str, Tuple[str, str]],
+) -> List[str]:
+    """Return one plain-language message per failed known case.
+
+    *spine_records* maps the uid of each listed case that is a main record
+    to its (organisationname, postcode).
+    """
+
+    failures = []
+    for case in cases:
+        uid = case["uid"]
+        note = f" [{case['note']}]" if case.get("note") else ""
+        found = spine_records.get(uid)
+        if case["expected_present"] == "no":
+            if found is not None:
+                failures.append(
+                    f"known-case check FAILED: {uid} must not be a main "
+                    f"record, but the spine has it as {found[0]!r}{note}"
+                )
+            continue
+        if found is None:
+            failures.append(
+                f"known-case check FAILED: {uid} must be a main record "
+                f"but is not in the spine{note}"
+            )
+            continue
+        name, postcode = found
+        wrong = []
+        if case["expected_name"] and _squash(name) != _squash(
+            case["expected_name"]
+        ):
+            wrong.append(
+                f"name is {name!r}, expected {case['expected_name']!r}"
+            )
+        if case["expected_postcode"] and _squash(postcode) != _squash(
+            case["expected_postcode"]
+        ):
+            wrong.append(
+                f"postcode is {postcode!r}, expected "
+                f"{case['expected_postcode']!r}"
+            )
+        if wrong:
+            failures.append(
+                f"known-case check FAILED: {uid} is a main record but its "
+                + "; ".join(wrong)
+                + note
+            )
+    return failures
 
 
 def _valid_uid(uid: str) -> bool:
@@ -476,6 +576,15 @@ def _validate(
             return _csv_rows(paths[name], CSV_HEADERS[name], problems)
         return _frame_rows(name, frames[name], CSV_HEADERS[name], problems)
 
+    known_cases: List[Dict[str, str]] = []
+    if KNOWN_CASES_PATH is not None:
+        try:
+            known_cases = load_known_cases(KNOWN_CASES_PATH)
+        except (OSError, ValueError) as exc:
+            problems.add(f"known-case list could not be read: {exc}")
+    known_case_uids = {case["uid"] for case in known_cases}
+    known_case_records: Dict[str, Tuple[str, str]] = {}
+
     spine_uids = set()
     active_spine_rows = 0
     removed_spine_rows = 0
@@ -495,6 +604,11 @@ def _validate(
                 )
             else:
                 spine_uids.add(uid)
+                if uid in known_case_uids:
+                    known_case_records[uid] = (
+                        row["organisationname"],
+                        row["postcode"],
+                    )
         register_date = _check_date(
             SPINE_FILENAME,
             logical_row,
@@ -575,6 +689,10 @@ def _validate(
                 f"inconsistent is_cic {is_cic!r} and cso_type "
                 f"{cso_type!r}"
             )
+
+    known_case_failures = check_known_cases(known_cases, known_case_records)
+    for failure in known_case_failures:
+        problems.add(failure)
 
     match_endpoints = set()
     match_keys: Dict[Tuple[str, str, str], int] = {}
@@ -833,6 +951,7 @@ def _validate(
             "sic_uids": len(sic_uids),
             "four_digit_sic_rows": four_digit_sic_rows,
             "five_digit_sic_rows": five_digit_sic_rows,
+            "known_cases_checked": len(known_cases),
         }
     )
     return ValidationResult(
@@ -863,6 +982,12 @@ def format_validation_report(result: ValidationResult) -> str:
             f"({result.metrics['four_digit_sic_rows']:,} four-digit rows; "
             f"{result.metrics['five_digit_sic_rows']:,} five-digit rows)",
         )
+    )
+    checked = result.metrics.get("known_cases_checked", 0)
+    lines.append(
+        f"  known-case checks: all {checked:,} passed"
+        if checked
+        else "  known-case checks: none run"
     )
     if result.warnings:
         lines.append("Warnings:")

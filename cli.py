@@ -63,6 +63,12 @@ from spine.release_io import (
     read_supplementary,
     spine_as_published,
 )
+from spine.publish_filter import (
+    apply_publish_filter,
+    ensure_not_filtered,
+    publish_filter as run_publish_filter,
+    write_filtered_release,
+)
 from spine.source_alignment import (
     SourceAlignmentInputError,
     check_source_alignment_frames,
@@ -295,6 +301,25 @@ def _write_console_report(path, text):
         handle.write(text + "\n")
 
 
+@cli.command("publish-filter")
+@click.option("-o", "outfile_base", default="public_spine",
+              help="Base name of the build outputs (as given to build-spine).")
+def publish_filter_command(outfile_base):
+    """
+    Remove the records that are built but not published - dormant companies,
+    property management companies and numbered shelf-company batches - from
+    the spine, matches, supplementary and SIC files. Run LAST, after
+    add-cso-type, seed-supplementary and suppress-echo-matches and before
+    validate-release. The unfiltered files are kept as <name>.prefilter.csv
+    and the removed main records are listed in <base>.excluded.csv (a review
+    log that is never packaged).
+    """
+    try:
+        run_publish_filter(outfile_base)
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 @cli.command("post-build")
 @click.argument("infiles", nargs=-1)
 @click.option("-o", "outfile_base", default="public_spine",
@@ -324,7 +349,8 @@ def post_build(infiles, outfile_base, ch_all_csv, prior_release_dir, ccew_csv,
     """
     Run every step that follows build-spine in one go: check-spine,
     build-sic-codes-list, add-cso-type, seed-supplementary,
-    suppress-echo-matches, validate-release and the source-alignment check.
+    suppress-echo-matches, publish-filter, validate-release and the
+    source-alignment check.
 
     Produces exactly the same files as running those commands one after
     another, but reads each large file once and passes the tables between
@@ -346,11 +372,16 @@ def post_build(infiles, outfile_base, ch_all_csv, prior_release_dir, ccew_csv,
     if alignment_report is None:
         alignment_report = str(output_dir / "source-alignment.txt")
 
+    try:
+        ensure_not_filtered(outfile_base)   # before any file is rewritten
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
     click.echo("post-build: loading the built spine and matches")
     spine = read_spine_for_classification(spine_csv)
     matches = read_matches(matches_csv)
 
-    click.echo("post-build 1/7: verify every input UID is represented")
+    click.echo("post-build 1/8: verify every input UID is represented")
     try:
         verify_representation_frames(
             infiles,
@@ -360,17 +391,17 @@ def post_build(infiles, outfile_base, ch_all_csv, prior_release_dir, ccew_csv,
     except RepresentationError as exc:
         raise click.ClickException(str(exc)) from exc
 
-    click.echo("post-build 2/7: build the SIC-code lookup")
+    click.echo("post-build 2/8: build the SIC-code lookup")
     sic_codes_lookup(ch_all_csv, matches_csv, sic_csv)
     sic = read_sic(sic_csv)
 
-    click.echo("post-build 3/7: add civil-society classifications")
+    click.echo("post-build 3/8: add civil-society classifications")
     spine = classify_spine(spine, sic)
     write_classified_spine(spine, spine_csv)
     # From here on the steps need the spine as its written file reads.
     spine = spine_as_published(spine, spine_csv)
 
-    click.echo("post-build 4/7: carry forward historical supplementary values")
+    click.echo("post-build 4/8: carry forward historical supplementary values")
     release_uids = release_uid_universe_frames(spine.iloc[:, 0], matches)
     supplementary, counts = seed_supplementary_frames(
         read_supplementary(supplementary_csv),
@@ -379,14 +410,29 @@ def post_build(infiles, outfile_base, ch_all_csv, prior_release_dir, ccew_csv,
     del release_uids
     write_seeded_supplementary(supplementary_csv, supplementary, counts)
 
-    click.echo("post-build 5/7: suppress bootstrap-echo match rows")
+    click.echo("post-build 5/8: suppress bootstrap-echo match rows")
     matches, suppressed, counts = suppress_echo_frames(
         matches, read_matches(prior_matches_csv),
         matches_csv, prior_matches_csv)
     write_suppressed_matches(matches_csv, matches, suppressed, counts)
     del suppressed
 
-    click.echo("post-build 6/7: release validation")
+    # The filter comes after every step that compares the build with the
+    # prior release, so the *.prefilter.csv files it keeps are the complete
+    # internal build, and before validation, so what is validated is exactly
+    # what is published.
+    click.echo("post-build 6/8: remove records that are not published")
+    try:
+        filtered = apply_publish_filter(spine, matches, supplementary, sic)
+        write_filtered_release(outfile_base, filtered)
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    spine, matches = filtered.spine, filtered.matches
+    supplementary, sic = filtered.supplementary, filtered.sic
+    withheld_uids = filtered.withdrawn_uids
+    del filtered
+
+    click.echo("post-build 7/8: release validation")
     in_memory = (not validate_from_disk
                  and os.path.basename(spine_csv) == SPINE_FILENAME)
     try:
@@ -407,7 +453,7 @@ def post_build(infiles, outfile_base, ch_all_csv, prior_release_dir, ccew_csv,
     _write_console_report(validation_report, report_text)
     click.echo(report_text)
 
-    click.echo("post-build 7/7: population source-alignment validation")
+    click.echo("post-build 8/8: population source-alignment validation")
     try:
         alignment = check_source_alignment_frames(
             spine_frame=spine,
@@ -419,6 +465,7 @@ def post_build(infiles, outfile_base, ch_all_csv, prior_release_dir, ccew_csv,
             ccni=Path(ccni_csv),
             companies_house=Path(ch_all_csv),
             ccni_encoding=ccni_encoding,
+            withheld_uids=withheld_uids,
         )
     except SourceAlignmentInputError as exc:
         message = "Source-alignment input error: %s" % exc

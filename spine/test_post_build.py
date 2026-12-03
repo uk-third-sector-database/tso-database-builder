@@ -17,6 +17,7 @@ from spine.release import (
     format_validation_report,
     validate_release,
 )
+from spine.publish_filter import publish_filter, withdrawn_uids_from_files
 from spine.release_io import (
     read_csv_rows,
     read_spine,
@@ -138,11 +139,14 @@ def _run_separately(build):
                        str(build["prior"] / SUPPLEMENTARY_FILENAME))
     suppress_echo_matches(base + ".matches.csv",
                           str(build["prior"] / MATCHES_FILENAME))
+    publish_filter(base)
     validation = format_validation_report(validate_release(build["out"]))
     alignment = format_report(check_source_alignment(
         spine=Path(base + ".spine.csv"), matches=Path(base + ".matches.csv"),
         ccew=Path(build["ccew"]), oscr=Path(build["oscr"]),
-        ccni=Path(build["ccni"]), companies_house=Path(build["ch_all"])))
+        ccni=Path(build["ccni"]), companies_house=Path(build["ch_all"]),
+        withheld_uids=withdrawn_uids_from_files(
+            base + ".excluded.csv", base + ".matches.prefilter.csv")))
     return validation, alignment
 
 
@@ -170,7 +174,16 @@ def _check_same_as_separate_steps(tmp_path, *extra):
     assert _csv_bytes(combined["out"]) == expected
     assert {"TSCS_spine.SIC_codes.csv", "TSCS_spine.supplementary.preseed.csv",
             "TSCS_spine.matches.preecho.csv",
-            "TSCS_spine.matches.suppressed-echo.csv"} <= set(expected)
+            "TSCS_spine.matches.suppressed-echo.csv",
+            "TSCS_spine.spine.prefilter.csv",
+            "TSCS_spine.matches.prefilter.csv",
+            "TSCS_spine.supplementary.prefilter.csv",
+            "TSCS_spine.SIC_codes.prefilter.csv",
+            "TSCS_spine.excluded.csv"} <= set(expected)
+    # nothing in the miniature build is withheld from publication
+    for name in ("spine", "matches", "supplementary", "SIC_codes"):
+        assert (expected["TSCS_spine.%s.csv" % name]
+                == expected["TSCS_spine.%s.prefilter.csv" % name])
     # one echo row suppressed, two prior supplementary rows seeded
     assert len(read_csv_rows(combined["base"] + ".matches.csv")[1]) == 2
     assert len(read_csv_rows(combined["base"] + ".supplementary.csv")[1]) == 4
@@ -192,6 +205,95 @@ def test_post_build_matches_the_separate_commands_byte_for_byte(tmp_path):
 
 def test_post_build_validating_from_disk_gives_the_same_result(tmp_path):
     _check_same_as_separate_steps(tmp_path, "--validate-from-disk")
+
+
+def _add_unpublished_companies(build):
+    """A dormant company (active at Companies House, with an absorbed
+    company and historical rows) and a property management company."""
+    base = build["base"]
+
+    def append(path, rows):
+        with open(path, "a", encoding="utf-8", newline="") as handle:
+            csv.writer(handle).writerows(rows)
+
+    append(build["infile"], [["GB-COH-00000007", "CH"], ["GB-COH-00000008", "CH"],
+                             ["GB-COH-00000009", "CH"]])
+    append(base + ".spine.csv", [
+        ["GB-COH-00000007", "SLEEPY LTD", "SLEEPY LTD", "7 LOW ROAD", "HULL",
+         "HU1 1AA", "06/07/2008", "", CH, "False"],
+        ["GB-COH-00000008", "THE FLATS MANAGEMENT COMPANY LIMITED",
+         "THE FLATS MANAGEMENT COMPANY LIMITED", "8 LOW ROAD", "HULL",
+         "HU1 1AB", "07/08/2009", "", CH, "False"],
+    ])
+    append(base + ".matches.csv", [
+        ["GB-COH-00000007", "00000007", "CH", "GB-COH-00000007", "00000009",
+         "CH", "GB-COH-00000009", "name - crossborder"],
+        ["", "00000002", "CH", "GB-COH-00000002", "00000008", "CH",
+         "GB-COH-00000008", "name - housing"],
+    ])
+    append(base + ".supplementary.csv", [
+        ["GB-COH-00000007", "SLEEPY OLD NAME", "SLEEPY OLD NAME", "", "", "",
+         "", "", CH, "00000007"],
+        ["GB-COH-00000009", "SLEEPY TWO", "SLEEPY TWO", "", "", "", "", "",
+         CH, "00000009"],
+    ])
+    append(build["ch_all"], [
+        ["GB-COH-00000007", "SLEEPY LTD", "99999 - Dormant Company", "07/2026", ""],
+        ["GB-COH-00000008", "THE FLATS", "98000", "07/2026", ""],
+        ["GB-COH-00000009", "SLEEPY TWO", "99999", "07/2026", ""],
+    ])
+
+
+def test_post_build_withholds_unpublished_records_and_keeps_the_full_build(tmp_path):
+    plain = _make_build(tmp_path / "plain")
+    build = _make_build(tmp_path / "filtered")
+    _add_unpublished_companies(build)
+
+    result = CliRunner().invoke(cli, _post_build_args(build))
+    assert result.exit_code == 0, result.output
+    assert CliRunner().invoke(cli, _post_build_args(plain)).exit_code == 0
+
+    base = build["base"]
+    # published: exactly what the build without those companies publishes
+    for name in ("spine", "matches", "supplementary"):
+        assert (Path("%s.%s.csv" % (base, name)).read_bytes()
+                == Path("%s.%s.csv" % (plain["base"], name)).read_bytes())
+    published = "".join(
+        Path("%s.%s.csv" % (base, name)).read_text(encoding="utf-8")
+        for name in ("spine", "matches", "supplementary", "SIC_codes"))
+    for uid in ("GB-COH-00000007", "GB-COH-00000008", "GB-COH-00000009"):
+        assert uid not in published
+    # the full internal build is kept
+    kept = read_spine(base + ".spine.prefilter.csv")
+    assert {"Dormant Company", "Property Management Company"} <= set(
+        kept["cso_subtype"])
+    assert len(read_csv_rows(base + ".matches.prefilter.csv")[1]) == 4
+    # review log
+    header, rows = read_csv_rows(base + ".excluded.csv")
+    log = {row[0]: dict(zip(header, row)) for row in rows}
+    assert set(log) == {"GB-COH-00000007", "GB-COH-00000008"}
+    assert log["GB-COH-00000007"]["reason"] == "subtype"
+    assert log["GB-COH-00000007"]["primary_sic"] == "99999"
+    # both reports cover the published files and explain the difference
+    assert "removed 2 of 7 main records" in result.output
+    validation = (build["out"] / "release-validation.txt").read_text()
+    assert "TSCS_spine.spine.csv: 5 logical rows" in validation
+    alignment = (build["out"] / "source-alignment.txt").read_text()
+    assert "Source-alignment gate: PASS" in alignment
+    assert "3 active record(s) deliberately not published" in alignment
+
+
+def test_post_build_refuses_to_filter_twice(tmp_path):
+    build = _make_build(tmp_path)
+    Path(build["base"] + ".spine.prefilter.csv").write_text("uid\n")
+    before = _csv_bytes(build["out"])
+
+    result = CliRunner().invoke(cli, _post_build_args(build))
+
+    assert result.exit_code != 0
+    assert "filtered already" in result.output
+    # stopped before any file was rewritten
+    assert _csv_bytes(build["out"]) == before
 
 
 def test_post_build_stops_before_writing_when_an_input_uid_is_missing(tmp_path):

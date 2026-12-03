@@ -478,3 +478,143 @@ def test_validate_release_frames_agrees_with_the_file_based_check(tmp_path):
 
     with pytest.raises(ReleaseValidationError, match="no in-memory table"):
         validate_release_frames(data_dir, {})
+
+
+# ---------------------------------------------------------------------------
+# records that are built but not published
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "subtype", ["Dormant Company", "Property Management Company"]
+)
+def test_validate_release_rejects_unpublished_subtypes(tmp_path, subtype):
+    data_dir = make_valid_release(tmp_path)
+    rows = read_csv_rows(data_dir / SPINE_FILENAME)
+    header = CSV_HEADERS[SPINE_FILENAME]
+    rows[2][header.index("is_cic")] = "False"
+    rows[2][header.index("cso_type")] = "Other"
+    rows[2][header.index("cso_subtype")] = subtype
+    write_csv(data_dir / SPINE_FILENAME, header, rows[1:])
+
+    with pytest.raises(ReleaseValidationError, match="expected one of"):
+        validate_release(data_dir)
+
+    rows[2][header.index("cso_subtype")] = "Sports Club"
+    write_csv(data_dir / SPINE_FILENAME, header, rows[1:])
+    validate_release(data_dir)
+
+
+def test_prepare_release_never_packages_the_filter_by_products(tmp_path):
+    data_dir = make_valid_release(tmp_path)
+    html, pdf, licence = make_guidance_files(tmp_path)
+    for name in (
+        "TSCS_spine.excluded.csv",
+        "TSCS_spine.spine.prefilter.csv",
+        "TSCS_spine.matches.prefilter.csv",
+        "TSCS_spine.supplementary.prefilter.csv",
+        "TSCS_spine.SIC_codes.prefilter.csv",
+    ):
+        (data_dir / name).write_text("uid\nGB-COH-INTERNAL\n", "utf-8")
+
+    package = prepare_release(
+        data_dir, html, pdf, licence, tmp_path / "release"
+    )
+
+    assert {path.name for path in package.output_dir.iterdir()} == set(
+        PAYLOAD_FILENAMES
+    ) | {TRANSPORT_ZIP_FILENAME}
+    with zipfile.ZipFile(package.transport_zip) as archive:
+        assert archive.namelist() == list(PAYLOAD_FILENAMES)
+        for member in archive.namelist():
+            assert b"GB-COH-INTERNAL" not in archive.read(member)
+
+
+# ---------------------------------------------------------------------------
+# known-case checks
+# ---------------------------------------------------------------------------
+
+
+def write_known_cases(tmp_path, monkeypatch, rows):
+    import spine.release as release
+
+    path = tmp_path / "known_cases.csv"
+    write_csv(path, release.KNOWN_CASES_HEADER, rows)
+    monkeypatch.setattr(release, "KNOWN_CASES_PATH", path)
+    return path
+
+
+def test_known_cases_pass_and_are_counted_in_the_report(tmp_path, monkeypatch):
+    from spine.release import format_validation_report
+
+    data_dir = make_valid_release(tmp_path)
+    write_known_cases(tmp_path, monkeypatch, [
+        ["GB-CHC-1", "yes", "Alpha  Trust", "e1 1aa", "name/postcode checked"],
+        ["GB-COH-00000002", "yes", "", "", "presence only"],
+        ["GB-SC-SC000003", "no", "", "", "absorbed, so not a main record"],
+    ])
+
+    result = validate_release(data_dir)
+
+    assert result.metrics["known_cases_checked"] == 3
+    assert "known-case checks: all 3 passed" in format_validation_report(result)
+
+
+def test_known_case_failures_are_reported_in_plain_words(tmp_path, monkeypatch):
+    data_dir = make_valid_release(tmp_path)
+    write_known_cases(tmp_path, monkeypatch, [
+        ["GB-CHC-404", "yes", "MISSING TRUST", "", "must exist"],
+        ["GB-CHC-1", "no", "", "", "must be absorbed"],
+        ["GB-COH-00000002", "yes", "GAMMA CIC", "LS1 1AB", "details"],
+    ])
+
+    with pytest.raises(ReleaseValidationError) as caught:
+        validate_release(data_dir)
+
+    errors = caught.value.errors
+    assert len(errors) == 3
+    assert all(e.startswith("known-case check FAILED: ") for e in errors)
+    assert "GB-CHC-404 must be a main record but is not in the spine" in errors[0]
+    assert "[must exist]" in errors[0]
+    assert "GB-CHC-1 must not be a main record" in errors[1]
+    assert "name is 'BETA CIC', expected 'GAMMA CIC'" in errors[2]
+    assert "postcode is 'LS1 1AA', expected 'LS1 1AB'" in errors[2]
+
+
+def test_known_cases_are_also_checked_on_tables_in_memory(tmp_path, monkeypatch):
+    from spine.release import validate_release_frames
+    from spine.release_io import read_str_csv
+
+    data_dir = make_valid_release(tmp_path)
+    frames = {name: read_str_csv(data_dir / name) for name in CSV_HEADERS}
+    write_known_cases(tmp_path, monkeypatch, [["GB-CHC-1", "no", "", "", ""]])
+
+    with pytest.raises(ReleaseValidationError, match="known-case check FAILED"):
+        validate_release_frames(data_dir, frames)
+
+
+def test_an_unreadable_known_case_list_fails_validation(tmp_path, monkeypatch):
+    import spine.release as release
+
+    data_dir = make_valid_release(tmp_path)
+    write_known_cases(tmp_path, monkeypatch, [["GB-CHC-1", "maybe", "", "", ""]])
+    with pytest.raises(ReleaseValidationError, match="expected_present of yes or no"):
+        validate_release(data_dir)
+
+    monkeypatch.setattr(release, "KNOWN_CASES_PATH", tmp_path / "absent.csv")
+    with pytest.raises(ReleaseValidationError, match="known-case list could not be read"):
+        validate_release(data_dir)
+
+
+def test_the_shipped_known_case_list_is_readable():
+    from pathlib import Path
+
+    import spine.release as release
+
+    path = Path(release.__file__).resolve().parent / "checks" / "known_cases.csv"
+    cases = {case["uid"]: case for case in release.load_known_cases(path)}
+
+    assert cases["GB-CHC-297806"]["expected_present"] == "yes"
+    assert cases["GB-CHC-297806"]["expected_name"] == "HOMELESS OXFORDSHIRE LIMITED"
+    assert cases["GB-CHC-297806"]["expected_postcode"] == "OX1 1UL"
+    assert cases["GB-CHC-1093336"]["expected_present"] == "no"

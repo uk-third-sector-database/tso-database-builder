@@ -1,0 +1,3 @@
+uid,expected_present,expected_name,expected_postcode,note
+GB-CHC-297806,yes,HOMELESS OXFORDSHIRE LIMITED,OX1 1UL,Active charity that must be its own main record (was wrongly absorbed into GB-CHC-1093336 through a merger chain)
+GB-CHC-1093336,no,,,Oxford Homeless Medical Fund - removed charity that must not be a main record (it had absorbed Homeless Oxfordshire)

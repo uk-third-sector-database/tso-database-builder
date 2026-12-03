@@ -28,6 +28,13 @@ source record resolves to a final spine row with a blank ``removeddate``.
 Direct UIDs resolve to themselves; absorbed UIDs resolve through nonblank
 ``matches.uid`` values. Association-only match rows have a blank ``uid`` and
 are deliberately ignored.
+
+Records that are built but deliberately not published (``spine.publish_filter``:
+dormant companies, property management companies, shelf-company batches) are
+active in Companies House yet absent from the published spine by design. Pass
+their uids as ``withheld_uids`` (command line: ``--excluded`` with
+``--prefilter-matches``) and they are counted separately instead of being
+reported as unresolved.
 """
 
 from __future__ import annotations
@@ -62,6 +69,8 @@ class SourceAlignmentResult:
     # Companies House society-number records whose absorbing organisation is
     # an FCA-deregistered society: removed on the FCA's authority, not stale.
     fca_deferred_links: tuple[tuple[str, str], ...] = ()
+    # Active source records deliberately left out of the published release.
+    withheld_source_uids: tuple[str, ...] = ()
 
     @property
     def unresolved_count(self) -> int:
@@ -591,6 +600,7 @@ def _compare_source(
     active_uids: set[str],
     final_spine: Mapping[str, str],
     absorption_parents: Mapping[str, str],
+    withheld_uids: frozenset = frozenset(),
 ) -> SourceAlignmentResult:
     direct = active_uids.intersection(final_spine)
     effective = {
@@ -601,8 +611,13 @@ def _compare_source(
         )
         for uid in active_uids
     }
+    withheld = tuple(sorted(
+        uid for uid, parent in effective.items()
+        if not parent and uid in withheld_uids
+    ))
     unresolved = tuple(sorted(
-        uid for uid, parent in effective.items() if not parent
+        uid for uid, parent in effective.items()
+        if not parent and uid not in withheld_uids
     ))
     resolved = {
         uid: parent
@@ -630,6 +645,7 @@ def _compare_source(
         unresolved_source_uids=unresolved,
         false_removed_links=false_removed_links,
         fca_deferred_links=fca_deferred_links,
+        withheld_source_uids=withheld,
     )
 
 
@@ -642,6 +658,7 @@ def check_source_alignment(
     ccni: Path | str,
     companies_house: Path | str,
     ccni_encoding: str = "latin-1",
+    withheld_uids: Iterable[str] = (),
 ) -> SourceAlignmentReport:
     """Compare current source status with direct or absorbed final rows."""
 
@@ -655,6 +672,7 @@ def check_source_alignment(
         ccni=ccni,
         companies_house=companies_house,
         ccni_encoding=ccni_encoding,
+        withheld_uids=frozenset(withheld_uids),
     )
 
 
@@ -669,6 +687,7 @@ def check_source_alignment_frames(
     ccni: Path | str,
     companies_house: Path | str,
     ccni_encoding: str = "latin-1",
+    withheld_uids: Iterable[str] = (),
 ) -> SourceAlignmentReport:
     """The same check with the final spine and matches already in memory.
 
@@ -689,6 +708,7 @@ def check_source_alignment_frames(
         ccni=ccni,
         companies_house=companies_house,
         ccni_encoding=ccni_encoding,
+        withheld_uids=frozenset(withheld_uids),
     )
 
 
@@ -701,6 +721,7 @@ def _alignment_report(
     ccni: Path | str,
     companies_house: Path | str,
     ccni_encoding: str,
+    withheld_uids: frozenset = frozenset(),
 ) -> SourceAlignmentReport:
     sources = (
         ("CCEW", active_ccew_uids(ccew)),
@@ -722,6 +743,7 @@ def _alignment_report(
                 active,
                 final_spine,
                 absorption_parents,
+                withheld_uids,
             )
             for source, active in sources
         ),
@@ -776,6 +798,14 @@ def format_report(
                 "registered-society record(s) deferred to the FCA "
                 "deregistration of the society that absorbs them "
                 "(not counted as false-removed)"
+            )
+    for result in report.results:
+        if result.withheld_source_uids:
+            lines.append(
+                f"{result.source}: {len(result.withheld_source_uids):,} "
+                "active record(s) deliberately not published (dormant, "
+                "property management or shelf-company records and the "
+                "organisations absorbed into them; not counted as unresolved)"
             )
     for result in report.results:
         if not result.false_removed_links:
@@ -835,6 +865,7 @@ def _json_report(report: SourceAlignmentReport) -> str:
                 ),
                 "false_removed_parent_count": result.false_removed_count,
                 "fca_deferred_source_count": len(result.fca_deferred_links),
+                "withheld_source_count": len(result.withheld_source_uids),
                 "false_removed_parent_uids": result.false_removed_uids,
                 "false_removed_links": [
                     {
@@ -879,6 +910,20 @@ def _parser() -> argparse.ArgumentParser:
         help="Processed chronological CH.all.csv input",
     )
     parser.add_argument(
+        "--excluded",
+        type=Path,
+        help=(
+            "TSCS_spine.excluded.csv written by publish-filter: its records "
+            "are deliberately unpublished, not unresolved. Needs "
+            "--prefilter-matches"
+        ),
+    )
+    parser.add_argument(
+        "--prefilter-matches",
+        type=Path,
+        help="TSCS_spine.matches.prefilter.csv written by publish-filter",
+    )
+    parser.add_argument(
         "--ccni-encoding",
         default="latin-1",
         help="CCNI CSV encoding (default: latin-1)",
@@ -910,6 +955,23 @@ def main(
     if args.max_examples < 0:
         print("--max-examples must be zero or greater", file=stderr)
         return 2
+    if (args.excluded is None) != (args.prefilter_matches is None):
+        print(
+            "--excluded and --prefilter-matches must be given together",
+            file=stderr,
+        )
+        return 2
+    withheld_uids: frozenset = frozenset()
+    if args.excluded is not None:
+        from spine.publish_filter import withdrawn_uids_from_files
+
+        try:
+            withheld_uids = withdrawn_uids_from_files(
+                args.excluded, args.prefilter_matches
+            )
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"Source-alignment input error: {exc}", file=stderr)
+            return 2
     try:
         report = check_source_alignment(
             spine=args.spine,
@@ -919,6 +981,7 @@ def main(
             ccni=args.ccni,
             companies_house=args.companies_house,
             ccni_encoding=args.ccni_encoding,
+            withheld_uids=withheld_uids,
         )
     except SourceAlignmentInputError as exc:
         print(f"Source-alignment input error: {exc}", file=stderr)
