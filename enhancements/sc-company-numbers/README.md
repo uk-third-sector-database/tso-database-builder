@@ -1,5 +1,13 @@
 # Scottish company numbers from charity accounts
 
+> **2026-12-03: the script has moved.** `find_sc_company_numbers.py` and its test file were merged
+> into one shared script, `../charity-company-numbers/find_company_numbers.py --jurisdiction sc`
+> (tests: `../charity-company-numbers/test_find_company_numbers.py`). The rules described below are
+> unchanged, and a re-run against Spine v1.3.1 reproduced `output/sc_company_number_matches.csv`
+> exactly (md5 baeaf4ecd6389d1efa0a9a16342adcfe). This folder keeps the original outputs (`output/`)
+> and the documents / Companies House cache (`work/`), which the new script still uses by default.
+> New outputs go to `../charity-company-numbers/output/`. See `../charity-company-numbers/README.md`.
+
 Standalone enhancement (not part of the builder). Finds Companies House numbers for
 Scottish charities (`GB-SC-` uids, e.g. `GB-SC-SC055511`) that have no charity-to-company
 link in the Spine, by searching each charity's most recent annual-accounts text (a local
@@ -37,12 +45,17 @@ even without a company word. An `SC0` number needs a company word to count as sp
 
 ## Run
 
-    python find_sc_company_numbers.py --limit 50   # trial run on 50 charities
-    python find_sc_company_numbers.py              # full run (resumable; only Companies House calls)
+    cd ../charity-company-numbers
+    python find_company_numbers.py --jurisdiction sc --limit 50   # trial run on 50 charities
+    python find_company_numbers.py --jurisdiction sc              # full run (resumable)
+
+`--release-dir` now defaults to release-v1.3.2-Oct2026 (pass the v1.3.1 folder to reproduce the
+original run), `--work-dir` to this folder's `work/`, and `--out-dir` to
+`../charity-company-numbers/output/`.
 
 Inputs and defaults:
 
-- `--release-dir` release-v1.3.1-Sep2026 (Spine + matches files). Existing links are the
+- `--release-dir` (Spine + matches files); the original run used release-v1.3.1-Sep2026. Existing links are the
   `TSCS_spine.matches.csv` rows with `orgA_source = "OSCR"` and `orgB_source = "CH"`.
 - `work/docs/` - the accounts text, one markdown file per document named
   `{charity number}_{year end}.md` (e.g. `SC000003_2025-07-31.md`). These 7,501 OSCR documents
@@ -65,7 +78,7 @@ Caches in `work/` (resumable; re-runs make no repeat requests):
 - `ch_lookup_failures.csv` - numbers whose lookup failed this run (not cached, so a re-run
   retries them).
 
-Tests: `pytest test_find_sc_company_numbers.py`.
+Tests: `python -m pytest -q test_find_company_numbers.py` in `../charity-company-numbers/`.
 
 ## What counts as a number
 

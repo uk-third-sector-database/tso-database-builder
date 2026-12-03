@@ -1,5 +1,13 @@
 # NI company numbers from charity accounts
 
+> **2026-12-03: the script has moved.** `find_ni_company_numbers.py` and its test file were merged
+> into one shared script, `../charity-company-numbers/find_company_numbers.py --jurisdiction ni`
+> (tests: `../charity-company-numbers/test_find_company_numbers.py`). The rules described below are
+> unchanged, and a re-run against Spine v1.3.1 reproduced `output/ni_company_number_matches.csv`
+> exactly (md5 7a48cf39657e7c2962c16a7bbc81ed77). This folder keeps the original outputs (`output/`)
+> and the document / Companies House caches (`work/`), which the new script still uses by default.
+> New outputs go to `../charity-company-numbers/output/`. See `../charity-company-numbers/README.md`.
+
 Standalone enhancement (not part of the builder). Finds Companies House numbers for
 Northern Irish charities (`GB-NIC-` uids) that have no charity-to-company link in the
 Spine, by regex-searching each charity's most recent annual-accounts text from the
@@ -7,12 +15,17 @@ Braw corpus API, then looking each number up on the Companies House public data 
 
 ## Run
 
-    python find_ni_company_numbers.py --limit 50   # trial run on 50 charities
-    python find_ni_company_numbers.py              # full run (~1 request/1.05s; resumable)
+    cd ../charity-company-numbers
+    python find_company_numbers.py --jurisdiction ni --limit 50   # trial run on 50 charities
+    python find_company_numbers.py --jurisdiction ni              # full run (resumable)
+
+`--release-dir` now defaults to release-v1.3.2-Oct2026 (pass the v1.3.1 folder to reproduce the
+original run), `--work-dir` to this folder's `work/`, and `--out-dir` to
+`../charity-company-numbers/output/`.
 
 Inputs and defaults:
 
-- `--release-dir` release-v1.3.1-Sep2026 (Spine + matches files).
+- `--release-dir` (Spine + matches files); the original run used release-v1.3.1-Sep2026.
 - `--api-keys` braw-charity-accounts-api/.api-keys.local.json ("prod" key) for the corpus API.
 - `--ch-keys` the project `.env` (line `COH_API_KEYS=key1,key2,...`, the same keys
   `code/companies-house` uses); a plain one-key-per-line file also works. Requests to
@@ -32,7 +45,7 @@ Caches in `work/` (all resumable; re-runs make no repeat requests):
 - `fetch_failures.csv` / `ch_lookup_failures.csv` - documents / numbers that failed this run
   (not cached, so a re-run retries them).
 
-Tests: `pytest test_find_ni_company_numbers.py`.
+Tests: `python -m pytest -q test_find_company_numbers.py` in `../charity-company-numbers/`.
 
 ## What counts as a number
 
