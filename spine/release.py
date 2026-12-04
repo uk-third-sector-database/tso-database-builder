@@ -12,6 +12,7 @@ import hashlib
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -1097,6 +1098,32 @@ def _write_deterministic_zip(zip_path: Path, payload_dir: Path) -> None:
                     )
 
 
+# Waits between attempts to move the finished package into place: 30s in all.
+_RENAME_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 7.5, 15.0)
+
+
+def _rename_into_place(temporary_dir: Path, output_dir: Path) -> None:
+    """Rename the finished package to output_dir, retrying on PermissionError.
+
+    Inside a synced folder (Dropbox) newly written files are briefly locked,
+    so Windows refuses the rename (WinError 5 / WinError 32) for a few seconds.
+    """
+    for delay in (*_RENAME_RETRY_DELAYS, None):
+        # Guard the no-overwrite promise against a concurrent creator.
+        if output_dir.exists():
+            raise ReleasePackagingError(
+                f"output directory appeared during packaging; refusing to "
+                f"overwrite: {output_dir}"
+            )
+        try:
+            temporary_dir.rename(output_dir)
+            return
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
 def prepare_release(
     data_dir: Path | str,
     guidance_html: Path | str,
@@ -1209,13 +1236,7 @@ def prepare_release(
                     data_dir / name, temporary_dir / INTERNAL_DIRNAME / name
                 )
 
-        # Guard the no-overwrite promise against a concurrent creator.
-        if output_dir.exists():
-            raise ReleasePackagingError(
-                f"output directory appeared during packaging; refusing to "
-                f"overwrite: {output_dir}"
-            )
-        temporary_dir.rename(output_dir)
+        _rename_into_place(temporary_dir, output_dir)
         if create_zip:
             transport_zip = output_dir / TRANSPORT_ZIP_FILENAME
     except Exception:

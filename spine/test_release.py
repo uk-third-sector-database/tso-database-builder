@@ -731,3 +731,52 @@ def test_the_shipped_known_case_list_is_readable():
     assert cases["GB-CHC-297806"]["expected_name"] == "HOMELESS OXFORDSHIRE LIMITED"
     assert cases["GB-CHC-297806"]["expected_postcode"] == "OX1 1UL"
     assert cases["GB-CHC-1093336"]["expected_present"] == "no"
+
+
+def _flaky_rename(monkeypatch, failures):
+    """Make Path.rename raise PermissionError `failures` times, without waiting."""
+    from pathlib import Path
+
+    real_rename = Path.rename
+    calls = []
+
+    def rename(self, target):
+        calls.append(target)
+        if len(calls) <= failures:
+            raise PermissionError(5, "Access is denied")
+        return real_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", rename)
+    monkeypatch.setattr("spine.release.time.sleep", lambda seconds: None)
+    return calls
+
+
+def test_prepare_release_retries_rename_when_files_are_briefly_locked(
+    tmp_path, monkeypatch
+):
+    data_dir = make_valid_release(tmp_path)
+    html, pdf, licence = make_guidance_files(tmp_path)
+    output_dir = tmp_path / "release"
+    calls = _flaky_rename(monkeypatch, failures=2)
+
+    prepare_release(data_dir, html, pdf, licence, output_dir, create_zip=False)
+
+    assert len(calls) == 3
+    assert {path.name for path in output_dir.iterdir()} == set(
+        PAYLOAD_FILENAMES
+    )
+
+
+def test_prepare_release_reraises_a_persistent_rename_lock(
+    tmp_path, monkeypatch
+):
+    data_dir = make_valid_release(tmp_path)
+    html, pdf, licence = make_guidance_files(tmp_path)
+    output_dir = tmp_path / "release"
+    _flaky_rename(monkeypatch, failures=10**6)
+
+    with pytest.raises(PermissionError):
+        prepare_release(data_dir, html, pdf, licence, output_dir)
+
+    assert not output_dir.exists()
+    assert list(tmp_path.glob(".release.tmp-*")) == []
