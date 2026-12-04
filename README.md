@@ -53,8 +53,37 @@ ten steps, and finishes with both internal release validation and
 population-level source alignment. Set an explicit alternative seed only for
 determinism QA comparisons.
 
-Never reuse a previous staging directory. A failed run is retained for
-diagnosis; choose a new directory for the rerun.
+Never reuse a previous staging directory for a full build. A failed run is
+retained for diagnosis; choose a new directory for the rerun.
+
+### Rebuild without repeating the preparation steps (v1.4)
+
+When the prepared register files in `../raw_data` are already in place (for
+example after changing a linkage rule), rebuild from them in about nine
+minutes:
+
+```bash
+./rebuild_from_preprocessed.sh --code-dir . --raw-dir ../raw_data \
+  --prior-release ../published-v1.3.2 --out ../public_spine_data/run-2026-12 \
+  --ccew-current ../raw_data/ccew/ccew-publicextract.jul2026.csv \
+  --oscr-current ../raw_data/oscr/CharityExport-17-Jul-2026.csv \
+  --ccni-current ../raw_data/ccni/register_charitydetails_2026_07_18.csv \
+  --jobs 10
+```
+
+Add `--from-step 5` to an existing staging directory to rerun only the
+linking and everything after it (`--from-step 4` also re-reads the ten
+registers); both clear the earlier run's later files themselves. `RUNBOOK.md`
+section 7.7 says which step to restart from for which kind of change.
+
+### What v1.4 does not publish
+
+The build withholds dormant companies, property management companies and
+batches of numbered shelf companies from the four release files. The complete
+build and the list of withheld records are kept beside them
+(`*.prefilter.csv`, `TSCS_spine.excluded.csv`), and `prepare-release` copies
+them to an `internal/` folder that is not part of the ZIP. See `RUNBOOK.md`
+section 7.4.
 
 ## Validate or package
 
@@ -79,10 +108,15 @@ PYTHONUTF8=1 .tso/Scripts/python.exe cli.py prepare-release \
 
 Packaging validates the data and guidance again, copies only the four canonical
 CSVs, HTML, PDF, and licence, and creates a deterministic transport ZIP. It
-does not commit, push, deploy, or overwrite an existing directory.
+also copies the internal (unpublished) files to `internal/`, outside the ZIP.
+It does not commit, push, deploy, or overwrite an existing directory.
 
 Website promotion is a separate, deliberate manual step after release sign-off;
 see `RUNBOOK.md` section 6.
+
+Compare a candidate with the release it replaces (what left, what joined, and
+why) with `python spine/compare_releases.py <prior_dir> <new_dir> <out_dir>`;
+see `RUNBOOK.md` section 5.
 
 ## Developer shortcuts
 
