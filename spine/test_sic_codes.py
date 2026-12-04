@@ -211,6 +211,66 @@ def test_cso_subtype_name_rules_work_without_five_digit_sic(
     assert result.loc[0, "cso_subtype"] == expected
 
 
+PROPERTY = "Property Management Company"
+
+
+@pytest.mark.parametrize(
+    ("name", "sic", "is_property"),
+    [
+        # controls: still property management
+        ("Acme Management Company Limited", "98000", True),
+        ("X Court RTM", "68320", True),
+        ("CLT EOT Limited", "68100", True),
+        ("Alpha Residents Limited", "68320", True),
+        # 1. membership organisation (division 94): the name alone is
+        # still enough, whatever the SIC division
+        ("Acme Management Company Limited", "94990", True),
+        # 2. community land trusts, whatever the SIC code
+        ("Alpha Community Land Trust Limited", "68100", False),
+        ("Luxulyan CLT Limited", "68209", False),
+        ("Middlesbrough CLT Ltd", "98000", False),
+        # 3. residents', tenants' and community associations
+        ("Alpha Residents Association Limited", "98000", False),
+        ("Alpha Court Residents' Association Management Company Limited",
+         "68320", False),
+        ("Alpha Resident\u2019s Association", "68320", False),
+        ("Alpha Tenants' Association Limited", "68201", False),
+        ("Alpha Tenants and Residents Freehold Limited", "68320", False),
+        ("Alpha Tenants & Residents Limited", "68320", False),
+        ("Alpha Community Association Estate Management", "68320", False),
+        # 4. no usable five-digit SIC code: the name alone still decides
+        ("WILLOW MEWS FLAT MANAGEMENT COMPANY LTD", None, True),
+        ("WILLOW MEWS FLAT MANAGEMENT COMPANY LTD", " ", True),
+        ("WILLOW MEWS FLAT MANAGEMENT COMPANY LTD", "9800", True),
+        ("67 SOUTHVIEW DRIVE RTM COMPANY LIMITED", None, True),
+        ("67 SOUTHVIEW DRIVE RTM COMPANY LIMITED", " ", True),
+        ("67 SOUTHVIEW DRIVE RTM COMPANY LIMITED", "9800", True),
+        ("Alpha Residents Association Limited", None, False),
+    ],
+)
+def test_property_management_subtype_exceptions(tmp_path, name, sic, is_property):
+    spine_file = tmp_path / "spine.csv"
+    sic_file = tmp_path / "sic.csv"
+    output_file = tmp_path / "classified.csv"
+
+    pd.DataFrame([
+        {
+            "uid": "GB-COH-1",
+            "organisationname": name,
+            "source_register": "Companies House",
+            "is_cic": False,
+        }
+    ]).to_csv(spine_file, index=False)
+    pd.DataFrame([{"uid": "GB-COH-1", "SIC": sic}]).to_csv(
+        sic_file, index=False)
+
+    add_cso_type_to_spine(spine_file, sic_file, output_file,
+                          no_matches(tmp_path))
+
+    result = pd.read_csv(output_file)
+    assert (result.loc[0, "cso_subtype"] == PROPERTY) == is_property
+
+
 # ---------------------------------------------------------------------------
 # classification looks at every record linked to the main record
 # ---------------------------------------------------------------------------

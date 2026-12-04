@@ -200,14 +200,25 @@ def add_cso_subtype(
         ),
         # Dormant Company
         ("Dormant Company", unclassified & (sic == 99999)),
-        # Property Management Company
+        # Property Management Company. Owner decisions (December 2026):
+        # community land trusts and residents', tenants' and community
+        # associations never get this subtype, whatever their SIC code or
+        # other name words. Otherwise a division-68 SIC code or a
+        # property-style name is enough, whatever the SIC division.
         (
             "Property Management Company",
             unclassified
+            & ~name_upper.str.contains(
+                r"COMMUNITY LAND TRUST|\bCLT (?:LTD|LIMITED)\b"
+                r"|(?:RESIDENT|TENANT)['\u2019]?S['\u2019]? ASSOCIATION"
+                r"|TENANTS (?:AND|&) RESIDENTS|COMMUNITY ASSOCIATION",
+                na=False,
+                regex=True,
+            )
             & (
                 (div == 68)
                 | name_upper.str.contains(
-                    r"MANAGEMENT COMPANY|MANAGEMENT LIMITED|\bRTM\b|RIGHT TO MANAGE|FREEHOLD|COMMONHOLD|RESIDENTS ASSOCIATION|ESTATE MANAGEMENT",
+                    r"MANAGEMENT COMPANY|MANAGEMENT LIMITED|\bRTM\b|RIGHT TO MANAGE|FREEHOLD|COMMONHOLD|ESTATE MANAGEMENT",
                     na=False,
                     regex=True,
                 )
