@@ -4,7 +4,8 @@ Run: python -m pytest -q test_find_company_numbers.py
 """
 import pandas as pd
 
-from find_company_numbers import JURISDICTIONS, date_flag, normalise_name, score, to_matches_schema
+from find_company_numbers import (JURISDICTIONS, api_newer_than_local, date_flag, newest_per_charity, normalise_name,
+                                  score, to_matches_schema)
 
 NI, SC, CHC = JURISDICTIONS["ni"], JURISDICTIONS["sc"], JURISDICTIONS["chc"]
 NO_LINKS = pd.DataFrame(columns=["orgB_id_in_source", "orgA_uid"])
@@ -257,3 +258,25 @@ def test_chc_tiers_and_matches_schema():
                                "orgB_source", "orgB_uid", "match_type", "charity_number", "company_number"]
     assert m.iloc[0].tolist() == ["GB-CHC-1000001", "1000001-0", "ccew", "GB-CHC-1000001", "07000001", "CH",
                                   "GB-COH-07000001", "companyid - accounts regex", "1000001", "07000001"]
+
+
+# ---------- choosing the latest document across the local corpus copy and the corpus API ----------
+def _docs(rows):
+    return pd.DataFrame(rows, columns=["charity_number", "year_end_date", "doc_file"])
+
+
+def test_api_newer_than_local():
+    local = _docs([("1", "2023-03-31", "L1"), ("2", "2024-03-31", "L2"), ("3", "2022-12-31", "L3")])
+    api = _docs([("1", "2024-03-31", ""), ("2", "2024-03-31", ""), ("3", "2021-12-31", ""), ("4", "2020-12-31", "")])
+    # 1: API newer; 2: same year end (local kept); 3: local newer; 4: no local document
+    assert api_newer_than_local(api, local) == {"1": "2024-03-31", "4": "2020-12-31"}
+
+
+def test_newest_per_charity():
+    local = _docs([("1", "2023-03-31", "L1"), ("2", "2024-03-31", "L2"), ("3", "2022-12-31", "L3")])
+    down = _docs([("1", "2024-03-31", "D1"), ("2", "2024-03-31", "D2"), ("3", "2021-12-31", "D3"),
+                  ("4", "2020-12-31", "D4")])
+    got = newest_per_charity(local, down).set_index("charity_number")
+    assert got["doc_file"].to_dict() == {"1": "D1", "2": "L2", "3": "L3", "4": "D4"}
+    assert got.loc["1", "doc_origin"] == "corpus API" and got.loc["2", "doc_origin"] == "local corpus"
+    assert len(newest_per_charity(local, down.head(0))) == 3

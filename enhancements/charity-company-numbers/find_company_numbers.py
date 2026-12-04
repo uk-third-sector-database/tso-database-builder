@@ -4,8 +4,8 @@ One script for three charity registers, chosen with --jurisdiction:
 
   ni   Northern Ireland (CCNI, uids GB-NIC-...)       documents from the Braw corpus API
   sc   Scotland (OSCR, uids GB-SC-SC......)            documents from a local folder of OSCR accounts
-  chc  England and Wales (CCEW, uids GB-CHC-...)       documents from the local corpus copy, topped up
-                                                       from the corpus API where no local copy exists
+  chc  England and Wales (CCEW, uids GB-CHC-...)       the latest accounts across the local corpus copy
+                                                       and the corpus API (newer ones are downloaded)
 
 For each charity on the Spine with no charity-to-company link, the script reads the latest accounts,
 picks out anything that looks like a company number, looks every number up on the Companies House
@@ -578,24 +578,32 @@ def downloaded_catalogue(cfg: Settings, folder: Path) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["charity_number", "year_end_date", "doc_id", "doc_file"])
 
 
-def download_latest(cfg: Settings, numbers: list[str], key: str, work_dir: Path) -> tuple[int, int]:
-    """For each charity number: ask the corpus API for its list of accounts, download the last one.
+def download_latest(cfg: Settings, wanted: dict[str, str], key: str, work_dir: Path) -> tuple[int, int]:
+    """Download the corpus API's latest accounts for each charity in wanted ({charity number: year end}).
 
-    Resumable: a charity with a file already in work/docs/<register>/ is skipped; failures are
-    listed in work/fetch_failures.csv and retried on the next run. Returns (downloaded, failures).
+    The year end comes from the API's yearly catalogue. If the API no longer has that document (404),
+    the charity's own list of accounts is asked for and its last entry downloaded instead.
+    Resumable: a charity whose file for that year end (or a later one) is already in
+    work/docs/<register>/ is skipped; failures are listed in work/fetch_failures.csv and retried on
+    the next run. Returns (downloaded, failures).
     """
     folder = work_dir / "docs" / cfg.corpus_jurisdiction
     folder.mkdir(parents=True, exist_ok=True)
-    have = set(downloaded_catalogue(cfg, folder)["charity_number"])
-    todo = [n for n in numbers if n not in have]
-    print(f"  to download: {len(todo):,} (already downloaded: {len(numbers) - len(todo):,})", flush=True)
+    have = downloaded_catalogue(cfg, folder).groupby("charity_number")["year_end_date"].max().to_dict()
+    todo = [(n, y) for n, y in wanted.items() if have.get(n, "") < y]
+    print(f"  to download: {len(todo):,} (already downloaded: {len(wanted) - len(todo):,})", flush=True)
     failures: list[dict] = []
     fetched = 0
-    for i, n in enumerate(todo, 1):
+    for i, (n, year_end) in enumerate(todo, 1):
         try:
-            accounts = get(f"/catalogue/charity/{cfg.corpus_jurisdiction}/{n}", key)["accounts"]
-            year_end = max(a["year_end_date"] for a in accounts)  # the last entry
-            text = get(f"/accounts/{cfg.corpus_jurisdiction}/{n}/{year_end}?format=raw", key, raw=True)
+            try:
+                text = get(f"/accounts/{cfg.corpus_jurisdiction}/{n}/{year_end}?format=raw", key, raw=True)
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise
+                accounts = get(f"/catalogue/charity/{cfg.corpus_jurisdiction}/{n}", key)["accounts"]
+                year_end = max(a["year_end_date"] for a in accounts)  # the last entry
+                text = get(f"/accounts/{cfg.corpus_jurisdiction}/{n}/{year_end}?format=raw", key, raw=True)
             write_text_atomic(folder / f"{cfg.corpus_jurisdiction}-{n}-{year_end}.md", text)
             fetched += 1
         except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError, KeyError, ValueError) as e:
@@ -604,6 +612,24 @@ def download_latest(cfg: Settings, numbers: list[str], key: str, work_dir: Path)
             print(f"  downloads {i:,}/{len(todo):,} (new {fetched:,}, failed {len(failures):,})", flush=True)
     write_csv_atomic(pd.DataFrame(failures, columns=["doc_id", "error"]), work_dir / "fetch_failures.csv")
     return fetched, len(failures)
+
+
+def api_newer_than_local(api_latest: pd.DataFrame, local_latest: pd.DataFrame) -> dict[str, str]:
+    """{charity number: API year end} where the API's latest accounts are newer than the latest local
+    ones, or there are no local ones. Both inputs have one row per charity (the output of latest_docs)."""
+    local_year = dict(zip(local_latest["charity_number"], local_latest["year_end_date"]))
+    return {n: y for n, y in zip(api_latest["charity_number"], api_latest["year_end_date"])
+            if y > local_year.get(n, "")}
+
+
+def newest_per_charity(local: pd.DataFrame, downloaded: pd.DataFrame) -> pd.DataFrame:
+    """One document per charity: the later year end of the local and the downloaded one (a tie goes to
+    the local copy). doc_origin records which was used."""
+    both = pd.concat([local.assign(doc_origin="local corpus"), downloaded.assign(doc_origin="corpus API")],
+                     ignore_index=True)
+    # stable sort: for equal year ends the local row (first in `both`) stays first and is the one kept
+    both = both.sort_values("year_end_date", ascending=False, kind="stable")
+    return both.drop_duplicates("charity_number", keep="first").sort_index().reset_index(drop=True)
 
 
 def gather_docs(cfg: Settings, targets: pd.DataFrame, a: argparse.Namespace) -> tuple[pd.DataFrame, dict]:
@@ -627,27 +653,29 @@ def gather_docs(cfg: Settings, targets: pd.DataFrame, a: argparse.Namespace) -> 
         info["cached_docs"] = len(catalogue)
         docs = docs.head(a.limit) if a.limit else docs
         docs["doc_file"] = [flat_doc_path(a.work_dir, c, y) for c, y in zip(docs["charity_number"], docs["year_end_date"])]
-    else:  # CHC: local corpus copy first; corpus API only for targets with no local document
+    else:  # CHC: the latest accounts across the local corpus copy and the corpus API
         local = latest_docs(load_corpus_index(cfg, a.corpus_root), targets)
         info["targets_with_local_doc"] = len(local)
-        missing = targets[~targets["charity_number"].isin(set(local["charity_number"]))]
-        if a.limit:
-            local = local.head(a.limit)
-            missing = missing.head(0)  # a trial run downloads nothing
         folder = a.work_dir / "docs" / cfg.corpus_jurisdiction
-        if not a.no_download and len(missing):
+        if not a.no_download and not a.limit:  # a trial run (--limit) downloads nothing
             key = json.loads(a.api_keys.read_text())["prod"]  # never printed or logged
-            # one request per year lists every document the API holds, which saves asking
-            # separately about the ~200,000 charities that have no accounts at all
-            on_api = set(load_api_catalogue(cfg, key, a.work_dir)["charity_number"])
-            wanted = [n for n in missing["charity_number"] if n in on_api]
-            info["targets_without_local_doc_on_api"] = len(wanted)
-            print(f"targets with no local document but accounts on the corpus API: {len(wanted):,}", flush=True)
+            # one request per year lists every document the API holds (cached; delete
+            # work/catalogue_gb_chc.csv to refresh), which saves asking about each charity separately
+            api_latest = latest_docs(load_api_catalogue(cfg, key, a.work_dir), targets)
+            wanted = api_newer_than_local(api_latest, local)
+            has_local = set(local["charity_number"])
+            info["targets_without_local_doc_on_api"] = sum(n not in has_local for n in wanted)
+            info["targets_with_newer_doc_on_api"] = sum(n in has_local for n in wanted)
+            print(f"targets whose latest accounts are on the corpus API only: {len(wanted):,} "
+                  f"(no local document: {info['targets_without_local_doc_on_api']:,}; "
+                  f"local document is older: {info['targets_with_newer_doc_on_api']:,})", flush=True)
             info["docs_fetched_this_run"], info["fetch_failures"] = download_latest(cfg, wanted, key, a.work_dir)
-        downloaded = latest_docs(downloaded_catalogue(cfg, folder), missing) if folder.exists() else local.head(0)
-        info["targets_with_downloaded_doc"] = len(downloaded)
-        docs = pd.concat([local, downloaded], ignore_index=True)
-        info["targets_with_doc"] = info["targets_with_local_doc"] + len(downloaded)
+        downloaded = latest_docs(downloaded_catalogue(cfg, folder), targets) if folder.exists() else local.head(0)
+        docs = newest_per_charity(local, downloaded)
+        info["targets_with_doc"] = len(docs)
+        info["targets_with_downloaded_doc"] = int((docs["doc_origin"] == "corpus API").sum())
+        info["targets_using_local_doc"] = int((docs["doc_origin"] == "local corpus").sum())
+        docs = docs.head(a.limit) if a.limit else docs
     return docs, info
 
 
