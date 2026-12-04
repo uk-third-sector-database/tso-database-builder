@@ -27,7 +27,8 @@ Usage:
   --from-step N    resume an earlier run in an existing --out, starting at step N
                    (4 = sub-spines, 5 = linking, 6 = post-build). Default 4.
                    Step 6 rewrites the step 5 files in place, so it can only be
-                   run once on them: to repeat it, resume from step 5.
+                   run once on them: to repeat it, resume from step 5 (which
+                   first deletes the files an earlier step 6 left in --out).
 
 Writes <out>/timings.tsv (wall-clock seconds per step; step 6 also gets one
 line per part, 6.1 to 6.8) and <out>/rebuild.log (full output). Step 6 saves
@@ -309,6 +310,31 @@ run_post_build() {
 
 say "Rebuild from preprocessed files: code=$CODE_DIR raw=$RAW_DIR prior=$PRIOR_RELEASE_DIR out=$OUTPUT_DIR jobs=$JOBS from-step=$FROM_STEP python=$PYTHON_BIN"
 TOTAL_START="$(now_ms)"
+
+# Steps 4 and 5 write the linked files afresh, so anything an earlier step 6 left
+# in --out (for example in a copied folder) is stale, and step 6 refuses to run
+# while its own backup files exist. Only step 6's files are named here.
+if (( FROM_STEP <= 5 )); then
+    STALE_STEP6_FILES=(
+        "$OUTPUT_BASE.SIC_codes.csv"
+        "$OUTPUT_BASE.supplementary.preseed.csv"
+        "$OUTPUT_BASE.matches.preecho.csv"
+        "$OUTPUT_BASE.matches.suppressed-echo.csv"
+        "$OUTPUT_BASE.spine.prefilter.csv"
+        "$OUTPUT_BASE.matches.prefilter.csv"
+        "$OUTPUT_BASE.supplementary.prefilter.csv"
+        "$OUTPUT_BASE.SIC_codes.prefilter.csv"
+        "$OUTPUT_BASE.excluded.csv"
+        "$OUTPUT_DIR/release-validation.txt"
+        "$OUTPUT_DIR/source-alignment.txt"
+    )
+    for stale in "${STALE_STEP6_FILES[@]}"; do
+        if [[ -f "$stale" ]]; then
+            say "Removing stale step 6 output: $stale"
+            rm -f -- "$stale"
+        fi
+    done
+fi
 
 run_step_4
 
