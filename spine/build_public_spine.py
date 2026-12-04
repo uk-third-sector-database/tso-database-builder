@@ -1424,6 +1424,10 @@ class MainOrgList:
         self.cqc_number_pairs: list[tuple] = []
         # what the pair rules (R5-R8) did, one dict per proposed pair
         self.pair_rule_log: list[dict] = []
+        # the pair rules' reference data (pair_rules.ReferenceData), set by
+        # process_csvs_to_build_spine: rule R10 reads the Commission's CIO list from it
+        self.reference: pair_rules.ReferenceData | None = None
+        self._cio_list_usable: bool | None = None    # None = not looked at yet
 
 
     def __iter__(self):
@@ -1518,18 +1522,131 @@ class MainOrgList:
         """Rule R1 follow-on. The charities that sit inside main record `org` because
         the Register of Mergers makes `org` their final recipient, and that the
         incoming record names itself (record_points_at), in uid order. Empty when R1
-        is off, when there is no incoming record, or when `org` holds no such charity."""
+        is off, when there is no incoming record, or when `org` holds no such charity.
+
+        Rule R10 can leave a merger chain under a charity other than its final
+        recipient (a live transferor instead of a removed recipient). With R10 on, a
+        charity inside `org` therefore also counts when it is in the same chain the
+        other way round: it is a final recipient of `org`, or the two transferred to
+        the same final recipient."""
         if incoming is None or not rule_enabled('R1'):
             return []
+        finals = merger_final_recipients_ftc
+        r10_on = rule_enabled('R10')
         found = {}
         for m, matchtype in org.matched_orgs:
             if (matchtype == 'ftc'
                     and m.uid != org.uid
                     and m.source.lower() == org.source.lower()
-                    and org.uid in merger_final_recipients_ftc.get(m.uid, ())
+                    and (org.uid in finals.get(m.uid, ())
+                         or (r10_on and (m.uid in finals.get(org.uid, ())
+                                         or finals.get(m.uid, set())
+                                         & finals.get(org.uid, set()))))
                     and record_points_at(incoming, m)):
                 found.setdefault(m.uid, m)
         return [found[uid] for uid in sorted(found)]
+
+
+    def is_cio(self, uid):
+        """True when the Charity Commission's register extract lists charity `uid` as a
+        charitable incorporated organisation. This is the pair rules' own CIO list
+        (pair_rules.ReferenceData.cio_registered, as used by rule R8), not a second
+        one. If the reference files are not there, the answer is False for every
+        charity and a warning is printed once (rules R6-R8 stop the build over the
+        same missing files when they have pairs to check)."""
+        if self.reference is None:
+            return False
+        if self._cio_list_usable is None:
+            present = all(path and os.path.exists(path)
+                          for path in self.reference.paths().values())
+            if not present:
+                print('WARNING: rule R10 cannot read the Charity Commission CIO list '
+                      f'under {self.reference.raw_data_dir!r}: a charity counts as '
+                      'incorporated only if its register record has a company number.')
+            self._cio_list_usable = present and self.reference.available()
+        return self._cio_list_usable and uid in self.reference.cio_registered
+
+
+    def r10_prefers(self, a, b):
+        """Rule R10: True when charity record `a` should be the main record rather
+        than `b`, judged on each one's OWN register record:
+          (1) a charity still on the register beats a removed one;
+          (2) if both are on the register, an incorporated one (a company number on
+              its register record, or a CIO) beats an unincorporated one.
+        False when neither test separates them (the existing choice then stands)."""
+        # SubSpineOrg.removed() is the one definition of "removed"; a main record
+        # carries the same removeddate field, still its own at this point of the build
+        a_removed, b_removed = SubSpineOrg.removed(a), SubSpineOrg.removed(b)
+        if a_removed != b_removed:
+            return b_removed
+        if a_removed:
+            return False
+
+        def incorporated(org):
+            companyid = org.companyid
+            return bool((companyid and companyid != '0' * len(companyid)
+                         and companyid not in self.suppressed_companyids)
+                        or self.is_cio(org.uid))
+        return incorporated(a) and not incorporated(b)
+
+
+    def r10_main_record_choice(self, incoming, matched_org, takeover):
+        """Rule R10. `matched_org` is what an incoming record matched, and `takeover`
+        the existing choice: the list of matches it takes over as the new main record
+        (it is a Register-of-Mergers final recipient, rule R1), or None when it is to
+        be absorbed. Returns (takeover, matched_org) as they stand after R10.
+
+        R10 looks only at the charity main records on the incoming charity's own
+        register that an 'ftc' link (a Find that Charity same-as row or a Register of
+        Mergers row) joins it to:
+          - An incoming record that would take over does not, when one of them is
+            preferred to it (r10_prefers) - e.g. a removed "final recipient" does not
+            displace a charity still on the register. The preferred one becomes the
+            main record of the whole group instead: the others are folded into it
+            here, and the incoming record is then absorbed into it in the usual way.
+          - An incoming record that would be absorbed takes them over instead when it
+            is preferred to every one of them.
+        Whatever a main record had already absorbed moves with it. A charity that R10
+        puts inside another is noted in merged_uid_aliases, so that same-as and merger
+        rows naming it still reach the record that holds it."""
+        if not pair_rules.is_charity_main(incoming):
+            return takeover, matched_org
+        group = {}
+        for m, mt in matched_org:
+            if (mt == 'ftc' and pair_rules.is_charity_main(m)
+                    and m.source.lower() == incoming.source.lower()):
+                group.setdefault(m.uid, m)
+        if not group:
+            return takeover, matched_org
+        mains = [group[uid] for uid in sorted(group)]
+
+        if takeover is not None:
+            preferred = [m for m in mains if self.r10_prefers(m, incoming)]
+            if not preferred:
+                return takeover, matched_org
+            winner = preferred[0]
+            for m in preferred[1:]:
+                if self.r10_prefers(m, winner):
+                    winner = m
+            for m in mains:
+                if m is not winner:
+                    self.absorb_main_record(winner, m, 'ftc')
+            self.add_to_stores(winner)
+            self.merged_uid_aliases[incoming.uid] = winner.uid
+            print(f'R10: {winner.uid} stays the main record; {incoming.uid} joins it')
+            return None, [(winner, 'ftc')] + [(m, mt) for m, mt in matched_org
+                                              if m.uid not in group]
+
+        # ponytail: only when these charities are everything the record would be
+        # absorbed into; a record that also matched some other main record keeps the
+        # existing choice. Widen if such cases turn up in a build.
+        absorbing_uids = {m.uid for m, mt in matched_org if mt != 'companyid - companyid'}
+        if (absorbing_uids == set(group)
+                and all(self.r10_prefers(incoming, m) for m in mains)):
+            print(f'R10: {incoming.uid} becomes the main record over '
+                  f'{", ".join(sorted(group))}')
+            return [(m, 'ftc') for m in mains], matched_org
+        return None, matched_org
 
 
     def bridge_merge_parties(self, absorbing, incoming=None):
@@ -1829,6 +1946,7 @@ class MainOrgList:
         # is rebuilt from the list on every call so the list stays the single source of
         # truth (which uids are on it is decided in read_dkane_sameas).
         primary_ccew_uids = set(primary_ccew_orgs_ftc)
+        r10_on = rule_enabled('R10')
 
         def check_removal_dates(subspine_org, matched_orgs):
             ''' 
@@ -1882,14 +2000,22 @@ class MainOrgList:
             if matched_org:
                 #print('\nmatch: ',this_subspine_org.uid,this_subspine_org.normalisedname,' \n   to: ',matched_org)
                 check_removal_dates(this_subspine_org, matched_org)
-                # check if this org should be primary rather than matched:
-                if (this_subspine_org.uid in primary_ccew_uids):
+                # check if this org should be primary rather than matched: `takeover`
+                # is the list of matches it takes over as the new main record, or None
+                takeover = matched_org if this_subspine_org.uid in primary_ccew_uids else None
+                r10_takeover = False
+                if r10_on:
+                    r1_takeover = takeover is not None
+                    takeover, matched_org = self.r10_main_record_choice(
+                        this_subspine_org, matched_org, takeover)
+                    r10_takeover = takeover is not None and not r1_takeover
+                if takeover is not None:
                     #print(f"primary org found ({this_subspine_org.uid})")
                     # this is the primary org in the match
                     new_coreorg = this_subspine_org.to_core_org()
 
                     # need to attach any matches so far to new_coreorg, instead of matched_org
-                    for m,matchtype in matched_org:
+                    for m,matchtype in takeover:
                         new_coreorg.matched_orgs.extend([i for i in m.matched_orgs if i not in new_coreorg.matched_orgs])
                         reverted_m = SubSpineOrg(**m.__dict__)  # need to downgrade matched coreorg to subspine, and put it as a match in new_coreorg.
                         # (an add_to_stores(reverted_m) call used to sit here. It had no
@@ -1899,6 +2025,18 @@ class MainOrgList:
                         self.remove_from_stores(m)
                         new_coreorg.matched_orgs.append((reverted_m,matchtype))
                         self.add_to_stores(new_coreorg)
+
+                    if r10_takeover:
+                        # links naming a displaced charity now lead to the new main
+                        # record; a main record that merely shares the company number
+                        # keeps its association-only link, as in the branch below
+                        taken_uids = {m.uid for m, _ in takeover}
+                        for uid in sorted(taken_uids):
+                            self.merged_uid_aliases[uid] = new_coreorg.uid
+                        for m, matchtype in matched_org:
+                            if m.uid not in taken_uids:
+                                m.matched_orgs.append((this_subspine_org, matchtype))
+                                self.add_to_stores(m)
                 
                 else:
                     # merge the incoming record into ONE organisation only - the best match by
@@ -2099,14 +2237,17 @@ def convert_csv_to_list_of_subspine_orgs(csv_file: str) -> list[SubSpineOrg]:
 
 
 def apply_pair_rules(main_orgs, reference_dir, allow_missing_reference=False,
-                     accounts_company_number_files=ACCOUNTS_COMPANY_NUMBER_FILES):
+                     accounts_company_number_files=ACCOUNTS_COMPANY_NUMBER_FILES,
+                     reference=None):
     """Run the pair rules that are switched on (R5-R9) over the linked main records:
     find the pairs (spine/pair_rules.py), then fold each one together
     (MainOrgList.apply_pair_merges). Called once, after the last register has been
     linked and before anything is written."""
     if not any(rule_enabled(code) for code in pair_rules.PAIR_RULE_MATCH_TYPES):
         return []
-    reference = pair_rules.ReferenceData(reference_dir, allow_missing=allow_missing_reference)
+    if reference is None:
+        reference = pair_rules.ReferenceData(reference_dir,
+                                             allow_missing=allow_missing_reference)
     accounts_pairs = (pair_rules.read_accounts_company_numbers(accounts_company_number_files)
                       if rule_enabled('R9') else ())
     proposals = pair_rules.propose_merges(main_orgs, reference, rule_enabled, accounts_pairs)
@@ -2130,7 +2271,15 @@ def process_csvs_to_build_spine(csv_file_list_order, allow_missing_linkage=False
     load_linkage_tables(sameas_file=sameas_file, oscr_links_file=oscr_links_file,
                         allow_missing_linkage=allow_missing_linkage)
 
+    # Rules R5-R8 (and R10's CIO test) read reference files from the raw-data folder,
+    # which by default is the one that holds the same-as file's FTC_data folder
+    # (../raw_data). Nothing is read until a rule first needs it.
+    if pair_rule_reference_dir is None:
+        pair_rule_reference_dir = os.path.dirname(os.path.dirname(sameas_file))
+
     main_orgs = MainOrgList()
+    main_orgs.reference = pair_rules.ReferenceData(pair_rule_reference_dir,
+                                                   allow_missing=allow_missing_linkage)
     progress = []
     for csv_file in csv_file_list_order:
         print(f'\n\n------------------ PROCESS: Processing file {csv_file} ------------------')
@@ -2152,14 +2301,11 @@ def process_csvs_to_build_spine(csv_file_list_order, allow_missing_linkage=False
         print(f'{t},')
     print(']')
 
-    # Rules R5-R8: fold pairs of main records together. Their reference files sit in
-    # the raw-data folder, which by default is the one that holds the same-as file's
-    # FTC_data folder (../raw_data).
-    if pair_rule_reference_dir is None:
-        pair_rule_reference_dir = os.path.dirname(os.path.dirname(sameas_file))
+    # Rules R5-R8: fold pairs of main records together.
     apply_pair_rules(main_orgs, pair_rule_reference_dir,
                      allow_missing_reference=allow_missing_linkage,
-                     accounts_company_number_files=accounts_company_number_files)
+                     accounts_company_number_files=accounts_company_number_files,
+                     reference=main_orgs.reference)
 
     return main_orgs
 

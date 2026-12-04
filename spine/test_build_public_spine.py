@@ -3735,7 +3735,9 @@ def test_homeless_oxfordshire_chain_ends_under_the_final_recipient(tmp_path, sam
 def test_homeless_oxfordshire_without_rule_r1_stays_under_the_middle_charity(
         tmp_path, monkeypatch):
     # documents what the rule changes: with R1 off, the accident of row order decides
-    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R1')
+    # (R10 off as well: on its own it too keeps the live charity as the main record -
+    # see test_homeless_oxfordshire_stays_main_under_r10_alone)
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R1,R10')
     sameas = _write_sameas(tmp_path, [
         ("GB-CHC-1093336", "GB-CHC-297806", MERGER_SOURCE),
         ("GB-CHC-1000270", "GB-CHC-1093336", MERGER_SOURCE)])
@@ -3745,6 +3747,21 @@ def test_homeless_oxfordshire_without_rule_r1_stays_under_the_middle_charity(
                                             oscr_links_file=_empty_links(tmp_path))
     main_csv, _ = write_spine_and_read(main_orgs)
     assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1093336']
+
+
+def test_homeless_oxfordshire_stays_main_under_r10_alone(tmp_path, monkeypatch):
+    # R1 off, R10 on: row order would hand the group to the removed middle charity,
+    # but the live, incorporated charity is not displaced by a removed one
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R1')
+    sameas = _write_sameas(tmp_path, [
+        ("GB-CHC-1093336", "GB-CHC-297806", MERGER_SOURCE),
+        ("GB-CHC-1000270", "GB-CHC-1093336", MERGER_SOURCE)])
+    files = [write_input_data_to_tmp_file(_homeless_oxfordshire_inputs(), [],
+                                          SUB_SPINE_CSV_FIELDS)]
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=_empty_links(tmp_path))
+    main_csv, _ = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-297806']
 
 
 def _crossroads_build(tmp_path, company_name="Redbridge Crossroads - Caring for Carers"):
@@ -3810,6 +3827,173 @@ def test_company_following_its_charity_is_under_the_r1_switch(tmp_path, monkeypa
     main_csv, match_csv = write_spine_and_read(main_orgs)
     assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1051649', 'GB-COH-02647932']
     assert not [r for r in _rows(match_csv) if r['match_type'] == 'merge via bridge']
+
+
+# ---- R10: main record among charities joined by an 'ftc' link ---------------
+
+def _r10_build(tmp_path, ccew_rows, sameas_rows, **kwargs):
+    files = [write_input_data_to_tmp_file(ccew_rows, [], SUB_SPINE_CSV_FIELDS)]
+    main_orgs = process_csvs_to_build_spine(
+        files, sameas_file=_write_sameas(tmp_path, sameas_rows),
+        oscr_links_file=_empty_links(tmp_path), **kwargs)
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    return _rows(main_csv), _rows(match_csv)
+
+
+# Find that Charity lists each of these mergers the wrong way round: the row says the
+# charity still on the register transferred to the removed one. (live, removed)
+R10_REVERSED_MERGERS = [
+    (("1077722", "FAMILY LIVES"), ("1120107", "BULLYING UK")),
+    (("1174402", "CYNTHIA SPENCER HOSPICE"), ("1002926", "CYNTHIA SPENCER HOSPICE APPEAL")),
+]
+
+
+def _reversed_merger(live, removed):
+    # as the CCEW sub-spine is sorted: the live charity first
+    ccew_rows = [_ccew(*live, registerdate="01/02/2000"),
+                 _ccew(*removed, registerdate="01/02/1995", removeddate="03/04/2018")]
+    sameas_rows = [(f"GB-CHC-{live[0]}", f"GB-CHC-{removed[0]}", MERGER_SOURCE)]
+    return ccew_rows, sameas_rows
+
+
+@pytest.mark.parametrize("live, removed", R10_REVERSED_MERGERS)
+def test_r10_live_charity_beats_a_removed_final_recipient(tmp_path, live, removed):
+    main_rows, match_rows = _r10_build(tmp_path, *_reversed_merger(live, removed))
+    assert [r['uid'] for r in main_rows] == [f'GB-CHC-{live[0]}']
+    assert main_rows[0]['removeddate'] == ''
+    assert main_rows[0]['registerdate'] == '01/02/1995'     # earliest date, unchanged
+    assert [(r['uid'], r['orgB_uid'], r['match_type']) for r in match_rows] == [
+        (f'GB-CHC-{live[0]}', f'GB-CHC-{removed[0]}', 'ftc')]
+
+
+@pytest.mark.parametrize("live, removed", R10_REVERSED_MERGERS)
+def test_r10_off_keeps_the_removed_final_recipient_as_main(tmp_path, monkeypatch,
+                                                           live, removed):
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R10')
+    main_rows, _ = _r10_build(tmp_path, *_reversed_merger(live, removed))
+    assert [r['uid'] for r in main_rows] == [f'GB-CHC-{removed[0]}']
+
+
+def _dogs_trust(tmp_path):
+    # both on the register; 1167663 is a CIO (no company number), 227523 unincorporated.
+    # Newest registration first, as the sub-spine is sorted. The merger row makes the
+    # unincorporated charity the "final recipient".
+    ccew_rows = [_ccew("1167663", "DOGS TRUST", registerdate="09/06/2016"),
+                 _ccew("227523", "DOGS TRUST LEGACY", registerdate="13/03/1964")]
+    sameas_rows = [("GB-CHC-1167663", "GB-CHC-227523", MERGER_SOURCE)]
+    reference_dir = _write_reference_dir(tmp_path, cios=[("1167663", "2016-06-09")])
+    return ccew_rows, sameas_rows, reference_dir
+
+
+def test_r10_cio_beats_an_unincorporated_charity_when_both_are_live(tmp_path):
+    ccew_rows, sameas_rows, reference_dir = _dogs_trust(tmp_path)
+    main_rows, _ = _r10_build(tmp_path, ccew_rows, sameas_rows,
+                              pair_rule_reference_dir=reference_dir)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-1167663']
+
+
+def test_r10_off_leaves_dogs_trust_under_the_merger_recipient(tmp_path, monkeypatch):
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R10')
+    ccew_rows, sameas_rows, reference_dir = _dogs_trust(tmp_path)
+    main_rows, _ = _r10_build(tmp_path, ccew_rows, sameas_rows,
+                              pair_rule_reference_dir=reference_dir)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-227523']
+
+
+def test_r10_incorporated_charity_loaded_second_takes_over(tmp_path, monkeypatch):
+    # a plain same-as row (no merger): load order would leave the unincorporated
+    # charity as main; the one with a company number takes over, and what the first
+    # had already absorbed moves with it
+    ccew_rows = [_ccew("300", "NEW TRUST", registerdate="01/01/2020"),
+                 _ccew("200", "OLD FUND", registerdate="01/01/2010",
+                       removeddate="01/01/2015"),
+                 _ccew("100", "OLD TRUST LIMITED", registerdate="01/01/1990",
+                       companyid="01234567")]
+    ccew_rows = [ccew_rows[0], ccew_rows[2], ccew_rows[1]]     # live first
+    sameas_rows = [("GB-CHC-300", "GB-CHC-100", "manual"),
+                   ("GB-CHC-300", "GB-CHC-200", "manual")]
+    main_rows, match_rows = _r10_build(tmp_path, ccew_rows, sameas_rows)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-100']
+    assert {(r['uid'], r['orgB_uid']) for r in match_rows} == {
+        ('GB-CHC-100', 'GB-CHC-300'), ('GB-CHC-100', 'GB-CHC-200')}
+
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R10')
+    main_rows, _ = _r10_build(tmp_path, ccew_rows, sameas_rows)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-300']
+
+
+@pytest.mark.parametrize("removed_order", [("500", "400"), ("400", "500")])
+def test_r10_whole_merger_group_ends_under_the_live_charity(tmp_path, removed_order):
+    # live 300 and removed 400 both "transferred" to removed 500. Whichever removed
+    # charity is read first, all three end as one record under the live one, as they
+    # ended as one record under 500 before.
+    removed = {"500": _ccew("500", "RECIPIENT", removeddate="01/01/2019"),
+               "400": _ccew("400", "OTHER GIVER", removeddate="01/01/2019")}
+    ccew_rows = [_ccew("300", "LIVE GIVER")] + [removed[n] for n in removed_order]
+    main_rows, match_rows = _r10_build(tmp_path, ccew_rows, [
+        ("GB-CHC-300", "GB-CHC-500", MERGER_SOURCE),
+        ("GB-CHC-400", "GB-CHC-500", MERGER_SOURCE)])
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-300']
+    assert main_rows[0]['removeddate'] == ''
+    assert {(r['uid'], r['orgB_uid'], r['match_type']) for r in match_rows} == {
+        ('GB-CHC-300', 'GB-CHC-400', 'ftc'), ('GB-CHC-300', 'GB-CHC-500', 'ftc')}
+
+
+def test_r10_no_difference_leaves_the_r1_choice(tmp_path):
+    # both live, both unincorporated: the Register-of-Mergers recipient stays main
+    ccew_rows = [_ccew("300", "GIVER", registerdate="01/01/2020"),
+                 _ccew("100", "RECEIVER", registerdate="01/01/1990")]
+    main_rows, _ = _r10_build(tmp_path, ccew_rows,
+                              [("GB-CHC-300", "GB-CHC-100", MERGER_SOURCE)])
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-100']
+
+
+def _reversed_crossroads_build(tmp_path, cqc_names):
+    """The Crossroads pattern with the merger row the wrong way round: the Register of
+    Mergers row makes the REMOVED charity 1005208 the final recipient of the live
+    charity 1051649. A company and a CQC provider record name the charity `cqc_names`
+    ((number, name)); the company carries that charity's name."""
+    ccew_rows = [
+        _ccew("1051649", "EAST MIDLANDS CROSSROADS CARING FOR CARERS",
+              registerdate="22/12/1995", postcode="NG5 1AP"),
+        _ccew("1005208", "REDBRIDGE CROSSROADS CARING FOR CARERS",
+              registerdate="24/10/1991", removeddate="21/04/2020", postcode="RM6 4XH"),
+    ]
+    number, name = cqc_names
+    ch_row = _company("02647932", name, registerdate="23/09/1991")
+    cqc_row = make_cqc_row(uid="GB-CQC-1-119227578", id_in_source="1-119227578",
+                           organisationname=name, normalisedname=name.upper(),
+                           companyid="02647932", charitynumber=number)
+    files = [
+        write_input_data_to_tmp_file(ccew_rows, [], SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([ch_row], [], SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([cqc_row], [], SUB_SPINE_CSV_FIELDS + ['charitynumber']),
+    ]
+    sameas = _write_sameas(tmp_path, [("GB-CHC-1051649", "GB-CHC-1005208", MERGER_SOURCE)])
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=_empty_links(tmp_path))
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    links = {(r['uid'], r['orgB_uid'], r['match_type']) for r in _rows(match_csv)}
+    return [r['uid'] for r in _rows(main_csv)], links
+
+
+@pytest.mark.parametrize("cqc_names", [
+    ("1051649", "EAST MIDLANDS CROSSROADS CARING FOR CARERS"),   # the live transferor
+    ("1005208", "REDBRIDGE CROSSROADS CARING FOR CARERS"),       # the removed recipient
+])
+def test_r10_bridge_merged_company_follows_its_charity_to_the_new_main(tmp_path, cqc_names):
+    main_uids, links = _reversed_crossroads_build(tmp_path, cqc_names)
+    assert main_uids == ['GB-CHC-1051649']
+    assert ('GB-CHC-1051649', 'GB-CHC-1005208', 'ftc') in links
+    assert ('GB-CHC-1051649', 'GB-COH-02647932', 'merge via bridge') in links
+
+
+def test_r10_off_company_follows_its_charity_to_the_r1_final_recipient(tmp_path, monkeypatch):
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R10')
+    main_uids, links = _reversed_crossroads_build(
+        tmp_path, ("1051649", "EAST MIDLANDS CROSSROADS CARING FOR CARERS"))
+    assert main_uids == ['GB-CHC-1005208']
+    assert ('GB-CHC-1005208', 'GB-COH-02647932', 'merge via bridge') in links
 
 
 # ---- R3: Find that Charity correction list ---------------------------------

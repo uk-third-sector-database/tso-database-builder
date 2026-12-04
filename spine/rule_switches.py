@@ -36,6 +36,10 @@ RULES = {
                  "organisation"),
     'R9': (True, "Company numbers read from charity accounts (spine/corrections/"
                  "accounts_company_numbers/): the company is folded into the charity"),
+    'R10': (True, "Main record among charities joined by a Find that Charity or "
+                  "Register-of-Mergers link: a charity still on the register beats a "
+                  "removed one; if both are on it, an incorporated charity (company "
+                  "number or CIO) beats an unincorporated one; otherwise as R1"),
 }
 
 
