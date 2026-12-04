@@ -1,6 +1,12 @@
 import pandas as pd
 
-from spine.compare_releases import MATCH_COLS, new_match_types, section_match_rows
+from spine.compare_releases import (
+    MATCH_COLS,
+    new_match_types,
+    read_withheld_uids,
+    section_match_rows,
+    section_spine_uids_removed,
+)
 
 
 def _matches(rows):
@@ -53,3 +59,42 @@ def test_report_says_so_when_no_match_type_is_new(tmp_path):
     text = section_match_rows(release, release, str(tmp_path))
 
     assert "None: every match type in the new release was already present" in text
+
+
+def _spine(uids):
+    columns = ["uid", "organisationname", "normalisedname", "postcode", "source_register",
+               "registerdate", "removeddate", "cso_type"]
+    return pd.DataFrame([[uid, uid, uid, "", "Companies House", "", "", "Other"] for uid in uids],
+                        columns=columns, dtype=str)
+
+
+def test_withheld_uids_are_not_reported_as_lost(tmp_path):
+    # packaged release: the publish filter's log sits in internal/
+    release_dir = tmp_path / "release"
+    (release_dir / "internal").mkdir(parents=True)
+    (release_dir / "internal" / "TSCS_spine.excluded.csv").write_text(
+        "uid,organisationname,reason\nGB-COH-2,DORMANT LTD,subtype\n", encoding="utf-8")
+    # build directory: the log sits beside the release files
+    build_dir = tmp_path / "build"
+    build_dir.mkdir()
+    (build_dir / "TSCS_spine.excluded.csv").write_text(
+        "uid,organisationname,reason\nGB-COH-2,DORMANT LTD,shelf_batch\n", encoding="utf-8")
+
+    assert read_withheld_uids(str(release_dir)) == {"GB-COH-2": "subtype"}
+    assert read_withheld_uids(str(build_dir)) == {"GB-COH-2": "shelf_batch"}
+    assert read_withheld_uids(str(tmp_path)) == {}
+
+    prior = {"spine": _spine(["GB-CHC-1", "GB-COH-2", "GB-COH-3"])}
+    new = {"spine": _spine(["GB-CHC-1"]), "matches": _matches([]),
+           "withheld": read_withheld_uids(str(release_dir))}
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    text, out = section_spine_uids_removed(prior, new, str(out_dir))
+
+    status = dict(zip(out["uid"], out["status"]))
+    assert status == {"GB-COH-2": "withheld by publish filter", "GB-COH-3": "LOST"}
+    explanation = dict(zip(out["uid"], out["explanation"]))
+    assert explanation["GB-COH-2"] == "withheld by publish filter (subtype)"
+    assert "**WARNING: 1 LOST uid(s)**" in text
+    assert "1 uid(s) were deliberately withheld by the publish filter" in text
