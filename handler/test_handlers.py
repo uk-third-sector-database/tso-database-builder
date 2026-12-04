@@ -892,3 +892,116 @@ class TestCCNIKnownBadCompanyNumbers:
 
         assert result['100001'] == 'NI652013'
         assert result['100002'] == ''
+
+
+# ---------------------------------------------------------------------------
+# Rule R2: the Charity Commission register wins on company numbers
+# ---------------------------------------------------------------------------
+
+class TestCCEWRegisterWinsCompanyNumber:
+
+    def _base_row(self, **overrides):
+        # a row from the older base file: bare charity number, older snapshot
+        row = make_ccew_row(id_in_source='123456', iteration='01/2026',
+                            companyid='02617983')
+        row.update(overrides)
+        return row
+
+    def _register_row(self, **overrides):
+        row = make_ccew_row(id_in_source='123456-0', iteration='07/2026',
+                            companyid='01003466')
+        row.update(overrides)
+        return row
+
+    def test_register_number_replaces_a_different_base_number(self):
+        handler = CCEWDataHandler()
+        # register row deliberately FIRST, so "last row wins" would pick the base number
+        sub_spine, _ = handler.combine_org_details_per_source(
+            [self._register_row(), self._base_row()])
+        assert sub_spine['companyid'] == '01003466'
+
+    def test_blank_register_number_does_not_override_the_base_number(self):
+        handler = CCEWDataHandler()
+        sub_spine, _ = handler.combine_org_details_per_source(
+            [self._base_row(), self._register_row(companyid='')])
+        assert sub_spine['companyid'] == '02617983'
+
+    def test_base_number_dropped_when_register_gives_it_to_another_charity(self):
+        handler = CCEWDataHandler()
+        # the register gives 10934348 to charity 1174402 ...
+        handler.note_register_row(make_ccew_row(
+            uid='GB-CHC-1174402', id_in_source='1174402-0', iteration='07/2026',
+            companyid='10934348'))
+        # ... while the base file still shows it against the older charity 1002926
+        rows = [make_ccew_row(uid='GB-CHC-1002926', id_in_source='1002926',
+                              iteration='01/2026', companyid='10934348'),
+                make_ccew_row(uid='GB-CHC-1002926', id_in_source='1002926-0',
+                              iteration='07/2026', companyid='')]
+        sub_spine, _ = handler.combine_org_details_per_source(rows)
+        assert sub_spine['companyid'] == ''
+
+    def test_dropped_number_is_not_refilled_for_a_removed_charity(self):
+        # a removed charity's blank fields are refilled from its old base rows; the
+        # company number the register gives to another charity must not come back
+        handler = CCEWDataHandler()
+        handler.note_register_row(make_ccew_row(
+            uid='GB-CHC-1174402', id_in_source='1174402-0', iteration='07/2026',
+            companyid='10934348'))
+        rows = [make_ccew_row(uid='GB-CHC-1002926', id_in_source='1002926',
+                              iteration='01/2026', companyid='10934348',
+                              removeddate='09/10/2018'),
+                make_ccew_row(uid='GB-CHC-1002926', id_in_source='1002926-0',
+                              iteration='07/2026', companyid='',
+                              removeddate='09/10/2018')]
+        sub_spine, _ = handler.combine_org_details_per_source(rows)
+        assert sub_spine['removeddate'] == '09/10/2018'
+        assert sub_spine['companyid'] == ''
+
+    def test_number_formats_are_compared_not_text(self):
+        handler = CCEWDataHandler()
+        handler.note_register_row(make_ccew_row(
+            uid='GB-CHC-2', id_in_source='2-0', iteration='07/2026', companyid='1234567'))
+        rows = [make_ccew_row(uid='GB-CHC-1', id_in_source='1', iteration='01/2026',
+                              companyid='01234567'),
+                make_ccew_row(uid='GB-CHC-1', id_in_source='1-0', iteration='07/2026',
+                              companyid='')]
+        sub_spine, _ = handler.combine_org_details_per_source(rows)
+        assert sub_spine['companyid'] == ''
+
+    def test_charity_with_no_register_row_keeps_its_base_number(self):
+        handler = CCEWDataHandler()
+        handler.note_register_row(make_ccew_row(
+            uid='GB-CHC-2', id_in_source='2-0', iteration='07/2026', companyid='02617983'))
+        rows = [self._base_row(), self._base_row(organisationname='Other Name',
+                                                 normalisedname='OTHER NAME',
+                                                 primary_name='', companyid='')]
+        sub_spine, _ = handler.combine_org_details_per_source(rows)
+        assert sub_spine['companyid'] == '02617983'
+
+    def test_rule_changes_the_company_number_and_nothing_else(self, monkeypatch):
+        rows = [self._register_row(registerdate='20/07/1991', postcode='', fulladdress='',
+                                   city=''),
+                self._base_row(registerdate='06/06/1991')]
+        on, on_extras = CCEWDataHandler().combine_org_details_per_source(deepcopy(rows))
+        monkeypatch.setenv('SPINE_DISABLE_RULES', 'R2')
+        off, off_extras = CCEWDataHandler().combine_org_details_per_source(deepcopy(rows))
+        assert on_extras == off_extras
+        assert {k for k in on if on[k] != off[k]} == {'companyid'}
+
+    def test_rule_can_be_switched_off(self, monkeypatch):
+        monkeypatch.setenv('SPINE_DISABLE_RULES', 'R2')
+        handler = CCEWDataHandler()
+        sub_spine, _ = handler.combine_org_details_per_source(
+            [self._register_row(), self._base_row()])
+        # the old behaviour: whichever row with a number came last
+        assert sub_spine['companyid'] == '02617983'
+
+    def test_register_rows_are_noted_as_the_file_is_read(self):
+        handler = CCEWDataHandler()
+        raw = {'charitynumber': '1174402-0', 'organisationname': 'X', 'companyid': '10934348',
+               'housenumber': '', 'addressline1': '', 'addressline2': '', 'addressline3': '',
+               'addressline4': '', 'addressline5': '', 'city': '', 'postcode': '',
+               'registerdate': '', 'removeddate': '', 'primary_name': '1',
+               'primary_address': '1', 'cqc_reg': '', 'iteration': '07/2026'}
+        handler.format_row('organisationname', raw)
+        assert handler.register_number_holders() == {'10934348': {'GB-CHC-1174402'}}

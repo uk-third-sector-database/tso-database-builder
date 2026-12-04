@@ -161,6 +161,13 @@ MATCH_TYPES = frozenset({
     "name - care",
     "name - ni charity",
     "companyid - companyid",
+    # the v1.4 pair rules R5-R9 (spine/pair_rules.py): one main record folded into
+    # another after every register had been linked
+    "name - coop",
+    "name - trustee company",
+    "charity and company numbers - cqc",
+    "cic converted to cio",
+    "companyid - accounts regex",
     # not a match rule: records that two spine organisations were folded into one
     # because an incoming record matched both (build_public_spine.BRIDGE_MERGE_MATCH_TYPE)
     "merge via bridge",

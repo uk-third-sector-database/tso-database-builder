@@ -10,9 +10,101 @@ from datetime import datetime
 from tqdm import tqdm  
 
 from handler.base_definitions import EXTRA_DETAILS_CSV_FIELDS, SPINE_CSV_FIELDS, MATCHES_CSV_FIELDS, ORG_ID_MAPPING, SAMEAS_FILE, OSCR_LINKS_FILE
+from spine import pair_rules
+# The on/off switches for rules R1-R8 live in ONE place, spine/rule_switches.py
+# (override for a single run with the environment variable SPINE_DISABLE_RULES).
+from spine.rule_switches import RULES, rule_enabled, describe_switches
+
+# Rule R3: corrections to the Find that Charity same-as file, applied as it is read.
+FTC_CORRECTIONS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                    'corrections', 'ftc_link_corrections.csv')
+# Rule R9: company numbers read from charity accounts (high-confidence rows only),
+# copied here so the build does not depend on the enhancements folder.
+ACCOUNTS_COMPANY_NUMBER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                           'corrections', 'accounts_company_numbers')
+ACCOUNTS_COMPANY_NUMBER_FILES = tuple(
+    os.path.join(ACCOUNTS_COMPANY_NUMBER_DIR, name) for name in (
+        'chc_company_number_matches.csv',
+        'ni_company_number_matches_v132.csv',
+        'sc_company_number_matches_v132.csv'))
+LINK_CORRECTION_FIELDS = ['org_id_a', 'org_id_b', 'action', 'replacement_id', 'reason',
+                          'source_doc']
 
 
-def read_dkane_sameas(file, role='linkage', allow_missing=False):
+def read_link_corrections(file):
+    """Read a link-correction list (rule R3). One row per same-as link to correct:
+
+        org_id_a, org_id_b   the link exactly as the same-as file writes it
+        action               'drop'    - remove the link
+                             'replace' - keep org_id_a and point the link at
+                                         replacement_id instead of org_id_b
+        replacement_id       the right identifier (replace only)
+        reason, source_doc   why, and where the evidence is written up
+    """
+    with open(file, newline='', encoding='utf-8-sig') as f:
+        rows = [{k: (v or '').strip() for k, v in row.items()} for row in csv.DictReader(f)]
+    for n, row in enumerate(rows, start=2):
+        missing = [c for c in LINK_CORRECTION_FIELDS if c not in row]
+        if missing:
+            raise ValueError(f'{file}: missing column(s) {missing}')
+        if row['action'] not in ('drop', 'replace'):
+            raise ValueError(f"{file} line {n}: action must be 'drop' or 'replace', "
+                             f"not {row['action']!r}")
+        if row['action'] == 'replace' and not row['replacement_id']:
+            raise ValueError(f'{file} line {n}: a replace needs a replacement_id')
+        if not row['org_id_a'] or not row['org_id_b']:
+            raise ValueError(f'{file} line {n}: org_id_a and org_id_b are both required')
+    return rows
+
+
+def apply_link_corrections(df, corrections, label=''):
+    """Apply a correction list to the same-as table `df` (columns org_id_a, org_id_b).
+    A correction that matches no row is reported, never silently ignored."""
+    for row in corrections:
+        hit = (df['org_id_a'] == row['org_id_a']) & (df['org_id_b'] == row['org_id_b'])
+        if not hit.any():
+            print(f"WARNING: link correction {row['org_id_a']} / {row['org_id_b']} "
+                  f"({row['action']}) matched no row of {label}")
+            continue
+        if row['action'] == 'drop':
+            df = df[~hit]
+        else:
+            df = df.copy()
+            df.loc[hit, 'org_id_b'] = row['replacement_id']
+        print(f"Link correction applied to {int(hit.sum())} row(s): {row['org_id_a']} / "
+              f"{row['org_id_b']} -> {row['action']} {row['replacement_id']}".rstrip())
+    return df
+
+
+def merger_chain_final_recipients(merger_pairs):
+    """Rule R1. `merger_pairs` is the (transferring charity, receiving charity) rows of
+    the Register of Mergers. Returns {charity: set of FINAL recipients its transfers
+    lead to}, following chains to the end: with A -> B and B -> C, both A and B lead
+    to C. A charity that transferred to two bodies leads to both. A final recipient is
+    a charity that received a transfer and made none itself."""
+    transfers_to = {}
+    for giver, receiver in merger_pairs:
+        if giver != receiver:
+            transfers_to.setdefault(giver, set()).add(receiver)
+
+    finals = {}
+    for start in transfers_to:
+        reached, seen, queue = set(), {start}, [start]
+        while queue:
+            node = queue.pop()
+            onward = transfers_to.get(node)
+            if not onward:
+                reached.add(node)
+                continue
+            for nxt in sorted(onward):
+                if nxt not in seen:      # a loop in the register is not followed twice
+                    seen.add(nxt)
+                    queue.append(nxt)
+        finals[start] = reached
+    return finals
+
+
+def read_dkane_sameas(file, role='linkage', allow_missing=False, corrections_file=None):
 
     def get_org_code(org_id):
         parts = str(org_id).split('-')
@@ -40,6 +132,11 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False):
 
     df = df[wanted_cols].fillna('')
 
+    # Rule R3: correct known-wrong links before anything is read off the table
+    if corrections_file:
+        df = apply_link_corrections(df, read_link_corrections(corrections_file),
+                                    label=str(file))
+
     df['org_a_code'] = df['org_id_a'].apply(get_org_code)
     df['org_b_code'] = df['org_id_b'].apply(get_org_code)
 
@@ -59,6 +156,7 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False):
     ))
 
     primary_orgs = []
+    merger_pairs = []
     # how many times each uid currently sits on primary_orgs: used only to answer
     # "is x on the list?" without scanning it. The list itself (contents, repeats and
     # order) is built exactly as before.
@@ -80,9 +178,27 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False):
 
             primary_orgs.append(y)
             primary_org_counts[y] = primary_org_counts.get(y, 0) + 1
+            merger_pairs.append((x, y))
 
         ftc_dict.setdefault(x, set()).add(y)
         ftc_dict.setdefault(y, set()).add(x)
+
+    if rule_enabled('R1'):
+        # Rule R1 (merger chains). The list above keeps a charity that received a
+        # transfer and LATER (in file order) passed everything on only by accident of
+        # row order, so some chains ended up under a middle charity. Instead the
+        # primary charities are exactly the FINAL recipients of each chain; a charity
+        # whose transfers lead to two final recipients leaves both primary.
+        # Every charity in a chain is also linked straight to its final recipient(s):
+        # the links name organisations by uid, and a middle charity that has been
+        # folded into the final recipient is no longer a main record, so a link that
+        # stopped at the middle charity would otherwise find nothing.
+        finals = merger_chain_final_recipients(merger_pairs)
+        primary_orgs = sorted({f for reached in finals.values() for f in reached})
+        for giver in sorted(finals):
+            for final in sorted(finals[giver]):
+                ftc_dict.setdefault(giver, set()).add(final)
+                ftc_dict.setdefault(final, set()).add(giver)
 
     return ftc_dict, primary_orgs
 
@@ -99,7 +215,8 @@ def load_linkage_tables(sameas_file=SAMEAS_FILE, oscr_links_file=OSCR_LINKS_FILE
     global ftc_dict, primary_ccew_orgs_ftc, oscr_linkage_lookup
     ftc_dict, primary_ccew_orgs_ftc = read_dkane_sameas(
         sameas_file, role="Find that Charity same-as links (the 'ftc' match rule)",
-        allow_missing=allow_missing_linkage)
+        allow_missing=allow_missing_linkage,
+        corrections_file=FTC_CORRECTIONS_FILE if rule_enabled('R3') else None)
     oscr_linkage_lookup, _ = read_dkane_sameas(
         oscr_links_file, role="historic OSCR links (the 'oscr' match rule)",
         allow_missing=allow_missing_linkage)
@@ -308,7 +425,14 @@ def compress_extras_per_uid(values):
 BRIDGE_MERGE_MATCH_TYPE = 'merge via bridge'
 SOCIETY_NUMBER_MATCH_TYPE = 'society number - companies house'
 
-MATCHTYPE_ORDER = ['ftc', 'oscr', 'companyid - cqc', 'charityno - cqc', 'name - cqc', 'name - crossborder', 'companyid - coop mutual', SOCIETY_NUMBER_MATCH_TYPE, 'companyid - id_in_source' , 'name - housing', 'name - care', 'name - ni charity', 'companyid - companyid', BRIDGE_MERGE_MATCH_TYPE]
+# The four pair-rule types (rules R5-R8, spine/pair_rules.py) are like 'merge via bridge':
+# no call of SubSpineOrg.matches() produces them. They record that one main record was
+# folded into another after every register had been linked, and under which rule.
+MATCHTYPE_ORDER = ['ftc', 'oscr', 'companyid - cqc', 'charityno - cqc', 'name - cqc', 'name - crossborder', 'companyid - coop mutual', SOCIETY_NUMBER_MATCH_TYPE, 'companyid - id_in_source' , 'name - housing', 'name - care', 'name - ni charity', 'companyid - companyid',
+                   pair_rules.COOP_MATCH_TYPE, pair_rules.TRUSTEE_COMPANY_MATCH_TYPE,
+                   pair_rules.CQC_CORROBORATED_MATCH_TYPE, pair_rules.CIC_TO_CIO_MATCH_TYPE,
+                   pair_rules.ACCOUNTS_COMPANY_NUMBER_MATCH_TYPE,
+                   BRIDGE_MERGE_MATCH_TYPE]
 MATCHTYPE_RANK = {
     matchtype: rank for rank, matchtype in enumerate(MATCHTYPE_ORDER)
 }
@@ -701,7 +825,11 @@ class CoreOrganisation(BaseModel): # orgs for public spine
 
             for matched_org in matched_orgs:
                 # if matched_org has is_cic flag set to True, set is_cic flag for this org:
-                if matched_org.is_cic == 'True':
+                # (not across a 'cic converted to cio' link, rule R8: that link says the
+                # body stopped being a CIC when it became this CIO, and the later
+                # classification step types every is_cic record as a CIC)
+                if (matched_org.is_cic == 'True'
+                        and matchtype != pair_rules.CIC_TO_CIO_MATCH_TYPE):
                     self.is_cic = 'True'
 
                 if not matchtype == 'companyid - companyid':
@@ -744,6 +872,41 @@ class CoreOrganisation(BaseModel): # orgs for public spine
 
 
 #
+    def fill_blank_postcode(self):
+        """Rule R4. If this main record has no postcode, take one from its OWN
+        supplementary address rows: rows carrying this record's uid and register,
+        never the rows of records it has absorbed. The city is filled from the same
+        row if the main city is blank. Returns the row used, or None.
+
+        Supplementary rows carry no date, so "most recent" can only be judged from
+        the address: a row that repeats the main record's address (the register
+        extract's current address, here with its postcode attached) is the current
+        one and is preferred. Addresses are compared on their letters and digits
+        only, so stray commas and spaces do not hide a repeat, and the row may carry
+        extra closing words (a town or county). Failing that the first own row with
+        a postcode is used, in the supplementary file's stable sort order.
+        """
+        def letters_and_digits(text):
+            return re.sub(r'[^A-Z0-9]', '', (text or '').upper())
+
+        if self.postcode:
+            return None
+        own_rows = sorted(
+            (x for x in self.extras
+             if x.uid == self.uid and x.postcode
+             and x.source_register in ('', self.source_register)),
+            key=extra_info_sort_key)
+        if not own_rows:
+            return None
+        address = letters_and_digits(self.fulladdress)
+        same_address = [x for x in own_rows
+                        if address and letters_and_digits(x.fulladdress).startswith(address)]
+        chosen = (same_address or own_rows)[0]
+        self.postcode = chosen.postcode
+        if not self.city and chosen.city:
+            self.city = chosen.city
+        return chosen
+
     def sort_extras(self):
         """ 
         1. Find earliest register date & latest removed date 
@@ -753,6 +916,9 @@ class CoreOrganisation(BaseModel): # orgs for public spine
 
         # lenient date reader: blank or unreadable -> None
         parse_date = parse_spine_date
+
+        if rule_enabled('R4'):
+            self.fill_blank_postcode()
 
         def fix_dates_set(dates, order):
             """ Get earliest (order=0) or latest (order=-1) date from a set. """
@@ -1224,6 +1390,12 @@ class MainOrgList:
         # because the redirected link added candidates that the 'charityno - cqc' rule
         # cannot see and that stop a bridge merge (which needs exactly two).
         self.absorbed_uid_holders: dict[str, str] = {}
+        # CQC provider records that gave both a company number and a charity number,
+        # as (cqc uid, provider name, company number, charity number): read by pair
+        # rule R7 (spine/pair_rules.py).
+        self.cqc_number_pairs: list[tuple] = []
+        # what the pair rules (R5-R8) did, one dict per proposed pair
+        self.pair_rule_log: list[dict] = []
 
 
     def __iter__(self):
@@ -1381,13 +1553,15 @@ class MainOrgList:
         return survivor, loser, types_by_uid
 
 
-    def apply_bridge_merge(self, survivor, loser, bridge_org, types_by_uid):
-        """Fold `loser` into `survivor`, the two organisations bridged by `bridge_org`.
+    def absorb_main_record(self, survivor, loser, match_type):
+        """Absorb main record `loser` into main record `survivor` with match type
+        `match_type`. This is the ONE place two existing main records are combined:
+        bridge merges and the pair rules R5-R8 both come through here.
 
         The loser leaves the spine: it is removed from every index and becomes a matched
-        (absorbed) sub-organisation of the survivor with match type 'merge via bridge'.
-        The bridging record's uid is deliberately NOT written into the match type - it is
-        recoverable because the bridge's own match rows sit on the survivor.
+        (absorbed) sub-organisation of the survivor. Everything it had absorbed, its
+        supplementary rows and its association rows move to the survivor. The caller
+        re-indexes the survivor (add_to_stores) when it has finished with it.
         """
         # drop the loser from every index FIRST, while its own matched_orgs still
         # describe the keys it was indexed under
@@ -1424,8 +1598,8 @@ class MainOrgList:
 
         # the loser itself becomes a matched organisation of the survivor
         reverted_loser = SubSpineOrg(**loser.__dict__)
-        if (reverted_loser.uid, BRIDGE_MERGE_MATCH_TYPE) not in existing_links:
-            survivor.matched_orgs.append((reverted_loser, BRIDGE_MERGE_MATCH_TYPE))
+        if (reverted_loser.uid, match_type) not in existing_links:
+            survivor.matched_orgs.append((reverted_loser, match_type))
 
         # Re-parenting can leave the survivor holding an association-only row for a link
         # it now also absorbs (or two association-only rows for the same link). Release
@@ -1444,6 +1618,15 @@ class MainOrgList:
             kept_rows.append(match_row)
         survivor.sorted_matches = kept_rows
 
+
+    def apply_bridge_merge(self, survivor, loser, bridge_org, types_by_uid):
+        """Fold `loser` into `survivor`, the two organisations bridged by `bridge_org`,
+        with match type 'merge via bridge' (see absorb_main_record). The bridging
+        record's uid is deliberately NOT written into the match type - it is
+        recoverable because the bridge's own match rows sit on the survivor.
+        """
+        self.absorb_main_record(survivor, loser, BRIDGE_MERGE_MATCH_TYPE)
+
         bridge_types = ', '.join(sorted(
             set(types_by_uid[survivor.uid]) | set(types_by_uid[loser.uid]),
             key=lambda mt: (MATCHTYPE_RANK.get(mt, len(MATCHTYPE_ORDER)), mt),
@@ -1452,8 +1635,94 @@ class MainOrgList:
               f'via {bridge_org.uid} ({bridge_types})')
 
 
+    def apply_pair_merges(self, proposals):
+        """Apply the pairs proposed by the pair rules (R5-R8), in the order given.
+
+        Every proposal was read off the same snapshot, so an earlier merge can overtake
+        a later one. A proposal is skipped (and logged) when the record to be absorbed
+        is no longer a main record, and a survivor that has itself been absorbed in the
+        meantime is followed to the record that now holds it. Association-only links
+        between the two records are dropped: a record cannot be associated with itself.
+        Returns the log, one dict per proposal.
+        """
+        log = []
+        for proposal in proposals:
+            entry = {'rule': proposal.rule, 'match_type': proposal.match_type,
+                     'survivor_uid': proposal.survivor_uid,
+                     'absorbed_uid': proposal.absorbed_uid,
+                     'detail': proposal.detail, 'outcome': ''}
+            log.append(entry)
+            if proposal.skip_reason:
+                entry['outcome'] = proposal.skip_reason
+                continue
+            survivor_uid = resolve_merged_uid(proposal.survivor_uid, self.merged_uid_aliases)
+            entry['survivor_uid'] = survivor_uid
+            survivor = self._store.get(survivor_uid)
+            loser = self._store.get(proposal.absorbed_uid)
+            if loser is None or proposal.absorbed_uid in self.merged_uid_aliases:
+                now_under = resolve_merged_uid(proposal.absorbed_uid, self.merged_uid_aliases)
+                if now_under == survivor_uid:
+                    entry['outcome'] = 'not merged: the two are already one record'
+                else:
+                    entry['outcome'] = ('skipped: record to absorb is no longer a main '
+                                        f'record (now under {now_under})')
+                continue
+            if survivor is None:
+                entry['outcome'] = 'skipped: surviving record is not a main record'
+                continue
+            if survivor is loser:
+                entry['outcome'] = 'skipped: the two are already one record'
+                continue
+
+            # an association-only link between the two would become a self-link
+            for a, b in ((survivor, loser), (loser, survivor)):
+                a.matched_orgs = [(m, mt) for m, mt in a.matched_orgs
+                                  if not (mt == 'companyid - companyid' and m.uid == b.uid)]
+                a.sorted_matches = [row for row in a.sorted_matches
+                                    if not (not row.uid and row.orgB_uid == b.uid)]
+
+            self.remove_from_stores(survivor)   # its index keys are about to change
+            self.absorb_main_record(survivor, loser, proposal.match_type)
+
+            # A record that one of the pair had absorbed may be named by the other in
+            # an association-only (blank uid) row: it had matched both and could join
+            # only one. Now both are one record, that link is an absorbed link too
+            # (as it is after a bridge merge), not an association with itself.
+            absorbed_by_uid = {}
+            for m, mt in survivor.matched_orgs:
+                if mt != 'companyid - companyid':
+                    absorbed_by_uid.setdefault(m.uid, m)
+            links = {(m.uid, mt) for m, mt in survivor.matched_orgs}
+            kept_rows = []
+            for row in survivor.sorted_matches:
+                if (not row.uid and row.match_type != 'companyid - companyid'
+                        and row.orgB_uid in absorbed_by_uid):
+                    if (row.orgB_uid, row.match_type) not in links:
+                        survivor.matched_orgs.append(
+                            (absorbed_by_uid[row.orgB_uid], row.match_type))
+                        links.add((row.orgB_uid, row.match_type))
+                    continue
+                kept_rows.append(row)
+            survivor.sorted_matches = kept_rows
+
+            self.add_to_stores(survivor)
+            entry['outcome'] = 'merged'
+            print(f'Pair merge ({proposal.rule}, {proposal.match_type}): '
+                  f'{loser.uid} -> {survivor.uid}')
+        self.pair_rule_log.extend(log)
+        return log
+
+
     def merge(self, orgs: list[SubSpineOrg]):
         '''merge SubSpineOrgs onto MainOrgList (self): check for matches'''
+
+        # CQC provider records naming both a company and a charity number: kept for
+        # pair rule R7, which needs them after every register has been linked
+        for org in orgs:
+            if (org.source.lower() == 'carequalitycommission'
+                    and org.companyid and org.charitynumber):
+                self.cqc_number_pairs.append(
+                    (org.uid, org.organisationname, org.companyid, org.charitynumber))
 
         # Placeholder-companyid census for this source batch: a company number
         # held by PLACEHOLDER_COMPANYID_CLUSTER_SIZE or more distinct
@@ -1763,8 +2032,32 @@ def convert_csv_to_list_of_subspine_orgs(csv_file: str) -> list[SubSpineOrg]:
     return orglist
 
 
+def apply_pair_rules(main_orgs, reference_dir, allow_missing_reference=False,
+                     accounts_company_number_files=ACCOUNTS_COMPANY_NUMBER_FILES):
+    """Run the pair rules that are switched on (R5-R9) over the linked main records:
+    find the pairs (spine/pair_rules.py), then fold each one together
+    (MainOrgList.apply_pair_merges). Called once, after the last register has been
+    linked and before anything is written."""
+    if not any(rule_enabled(code) for code in pair_rules.PAIR_RULE_MATCH_TYPES):
+        return []
+    reference = pair_rules.ReferenceData(reference_dir, allow_missing=allow_missing_reference)
+    accounts_pairs = (pair_rules.read_accounts_company_numbers(accounts_company_number_files)
+                      if rule_enabled('R9') else ())
+    proposals = pair_rules.propose_merges(main_orgs, reference, rule_enabled, accounts_pairs)
+    log = main_orgs.apply_pair_merges(proposals)
+    for code in pair_rules.PAIR_RULE_MATCH_TYPES:
+        if rule_enabled(code):
+            mine = [e for e in log if e['rule'] == code]
+            print(f"PAIR RULE {code}: {len(mine)} pair(s) proposed, "
+                  f"{sum(e['outcome'] == 'merged' for e in mine)} merged")
+    return log
+
+
 def process_csvs_to_build_spine(csv_file_list_order, allow_missing_linkage=False,
-                                sameas_file=SAMEAS_FILE, oscr_links_file=OSCR_LINKS_FILE):
+                                sameas_file=SAMEAS_FILE, oscr_links_file=OSCR_LINKS_FILE,
+                                pair_rule_reference_dir=None,
+                                accounts_company_number_files=ACCOUNTS_COMPANY_NUMBER_FILES):
+    print('Rule switches for this build (spine/rule_switches.py):\n' + describe_switches())
     # load the external linkage tables up front: by default a missing file is a hard error
     # (a build without them silently loses the 'ftc' and 'oscr' links), unless the caller
     # explicitly opts out with allow_missing_linkage=True
@@ -1792,6 +2085,15 @@ def process_csvs_to_build_spine(csv_file_list_order, allow_missing_linkage=False
     for t in progress:
         print(f'{t},')
     print(']')
+
+    # Rules R5-R8: fold pairs of main records together. Their reference files sit in
+    # the raw-data folder, which by default is the one that holds the same-as file's
+    # FTC_data folder (../raw_data).
+    if pair_rule_reference_dir is None:
+        pair_rule_reference_dir = os.path.dirname(os.path.dirname(sameas_file))
+    apply_pair_rules(main_orgs, pair_rule_reference_dir,
+                     allow_missing_reference=allow_missing_linkage,
+                     accounts_company_number_files=accounts_company_number_files)
 
     return main_orgs
 
