@@ -104,7 +104,11 @@ def merger_chain_final_recipients(merger_pairs):
     return finals
 
 
-def read_dkane_sameas(file, role='linkage', allow_missing=False, corrections_file=None):
+def read_dkane_sameas(file, role='linkage', allow_missing=False, corrections_file=None,
+                      with_merger_chains=False):
+    """Read a same-as linkage file. Returns (links, primary charities), plus - when
+    `with_merger_chains` is set - {transferring charity: set of final recipients} as
+    used by rule R1 (empty when R1 is switched off)."""
 
     def get_org_code(org_id):
         parts = str(org_id).split('-')
@@ -118,7 +122,7 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False, corrections_fil
     except OSError as e:
         if allow_missing:
             print(f'WARNING: linkage file {file} ({role}) could not be read - building with no {role} links: {e}')
-            return {}, []
+            return ({}, [], {}) if with_merger_chains else ({}, [])
         raise RuntimeError(
             f'Required linkage file {file} ({role}) could not be read: {e}. '
             f'Building without it would silently drop these links from the spine. '
@@ -183,6 +187,7 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False, corrections_fil
         ftc_dict.setdefault(x, set()).add(y)
         ftc_dict.setdefault(y, set()).add(x)
 
+    finals = {}
     if rule_enabled('R1'):
         # Rule R1 (merger chains). The list above keeps a charity that received a
         # transfer and LATER (in file order) passed everything on only by accident of
@@ -200,6 +205,8 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False, corrections_fil
                 ftc_dict.setdefault(giver, set()).add(final)
                 ftc_dict.setdefault(final, set()).add(giver)
 
+    if with_merger_chains:
+        return ftc_dict, primary_orgs, finals
     return ftc_dict, primary_orgs
 
 
@@ -209,14 +216,18 @@ def read_dkane_sameas(file, role='linkage', allow_missing=False, corrections_fil
 ftc_dict = {}
 primary_ccew_orgs_ftc = []
 oscr_linkage_lookup = {}
+# Rule R1: {transferring charity uid: set of final recipient uids}; empty when R1 is off.
+# Used to recognise a charity that sits inside its final recipient because of R1.
+merger_final_recipients_ftc = {}
 
 
 def load_linkage_tables(sameas_file=SAMEAS_FILE, oscr_links_file=OSCR_LINKS_FILE, allow_missing_linkage=False):
-    global ftc_dict, primary_ccew_orgs_ftc, oscr_linkage_lookup
-    ftc_dict, primary_ccew_orgs_ftc = read_dkane_sameas(
+    global ftc_dict, primary_ccew_orgs_ftc, oscr_linkage_lookup, merger_final_recipients_ftc
+    ftc_dict, primary_ccew_orgs_ftc, merger_final_recipients_ftc = read_dkane_sameas(
         sameas_file, role="Find that Charity same-as links (the 'ftc' match rule)",
         allow_missing=allow_missing_linkage,
-        corrections_file=FTC_CORRECTIONS_FILE if rule_enabled('R3') else None)
+        corrections_file=FTC_CORRECTIONS_FILE if rule_enabled('R3') else None,
+        with_merger_chains=True)
     oscr_linkage_lookup, _ = read_dkane_sameas(
         oscr_links_file, role="historic OSCR links (the 'oscr' match rule)",
         allow_missing=allow_missing_linkage)
@@ -699,6 +710,23 @@ def bridge_evidence_is_strong_enough(org_a, types_a, org_b, types_b):
         any(mt in REGISTER_DECLARED_IDENTIFIER_MATCH_TYPES for mt in types_a)
         or any(mt in REGISTER_DECLARED_IDENTIFIER_MATCH_TYPES for mt in types_b))
     return both_sides_have_an_identifier and a_register_declared_it
+
+
+def record_points_at(incoming, absorbed):
+    """True when the incoming record names the absorbed record `absorbed` itself: by
+    charity number (a CQC provider's return), by normalised name, by company number, or
+    by a same-as link. Used only to pick out WHICH charity inside a merger-chain main
+    record a bridging record is about (see MainOrgList.transferor_named_by)."""
+    charitynumber = (getattr(incoming, 'charitynumber', '') or '').strip()
+    if charitynumber and absorbed.uid in ('GB-CHC-' + charitynumber,
+                                          'GB-SC-' + charitynumber):
+        return True
+    if incoming.normalisedname and incoming.normalisedname == absorbed.normalisedname:
+        return True
+    if absorbed.companyid and absorbed.companyid in (incoming.companyid,
+                                                     incoming.id_in_source):
+        return True
+    return absorbed.uid in ftc_dict.get(incoming.uid, ())
 
 
 def match_candidate_sort_key(candidate):
@@ -1486,7 +1514,25 @@ class MainOrgList:
         self._store.pop(org.uid, None)
 
 
-    def bridge_merge_parties(self, absorbing):
+    def transferor_named_by(self, incoming, org):
+        """Rule R1 follow-on. The charities that sit inside main record `org` because
+        the Register of Mergers makes `org` their final recipient, and that the
+        incoming record names itself (record_points_at), in uid order. Empty when R1
+        is off, when there is no incoming record, or when `org` holds no such charity."""
+        if incoming is None or not rule_enabled('R1'):
+            return []
+        found = {}
+        for m, matchtype in org.matched_orgs:
+            if (matchtype == 'ftc'
+                    and m.uid != org.uid
+                    and m.source.lower() == org.source.lower()
+                    and org.uid in merger_final_recipients_ftc.get(m.uid, ())
+                    and record_points_at(incoming, m)):
+                found.setdefault(m.uid, m)
+        return [found[uid] for uid in sorted(found)]
+
+
+    def bridge_merge_parties(self, absorbing, incoming=None):
         """Decide whether an incoming record is a "bridge" proving that two spine
         organisations are the same body.
 
@@ -1503,6 +1549,16 @@ class MainOrgList:
           4. both organisations are still live CoreOrganisations - one already folded
              into another can never be a merge party again, so merges cannot chain;
           5. the evidence clears bridge_evidence_is_strong_enough().
+
+        Rule R1 follow-on (needs `incoming`, the bridging record): with R1 a
+        transferring charity sits inside its final recipient, so a bridging record
+        that names that charity and its own company (the same charitable company on
+        two registers) now finds the final recipient where the charity used to be,
+        and the names no longer agree. When condition 5 fails for the two main
+        records, it is therefore tried again with the transferring charity the
+        incoming record names standing in for the final recipient - the SAME test,
+        on the charity the evidence is actually about. If it passes, the other record
+        follows its charity into the final recipient, which always survives.
 
         Returns (survivor, loser, types_by_uid), or None if no merge should happen.
         """
@@ -1546,6 +1602,16 @@ class MainOrgList:
         # 5. same name, or identifier-grade evidence on both sides
         if not bridge_evidence_is_strong_enough(org_a, types_by_uid[org_a.uid],
                                                 org_b, types_by_uid[org_b.uid]):
+            # Rule R1 follow-on: retry with the absorbed transferring charity that the
+            # incoming record names in place of the final recipient that now holds it
+            for holder, other in ((org_a, org_b), (org_b, org_a)):
+                for charity in self.transferor_named_by(incoming, holder):
+                    if bridge_evidence_is_strong_enough(
+                            charity, types_by_uid[holder.uid],
+                            other, types_by_uid[other.uid]):
+                        print(f'Bridge merge follows merger chain: {other.uid} pairs '
+                              f'with {charity.uid}, now held by {holder.uid}')
+                        return holder, other, types_by_uid
             return None
 
         # the earlier-loaded register survives (explicit sort, never an unordered min)
@@ -1848,7 +1914,7 @@ class MainOrgList:
                     # the two are one and the same body, so they are folded into a single
                     # organisation instead of one absorbing the record while the other
                     # keeps a blank-uid association row.
-                    bridge = self.bridge_merge_parties(absorbing)
+                    bridge = self.bridge_merge_parties(absorbing, this_subspine_org)
 
                     if bridge is not None:
                         survivor, loser, types_by_uid = bridge

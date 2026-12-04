@@ -3747,6 +3747,71 @@ def test_homeless_oxfordshire_without_rule_r1_stays_under_the_middle_charity(
     assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1093336']
 
 
+def _crossroads_build(tmp_path, company_name="Redbridge Crossroads - Caring for Carers"):
+    """The Crossroads pattern. A charitable company is on the charity register
+    (1005208) and at Companies House (02647932) under one name, and a CQC provider
+    record cites both numbers. The Register of Mergers says the charity transferred to
+    East Midlands Crossroads (1051649), so with R1 the charity sits inside 1051649."""
+    ccew_rows = [
+        _ccew("1051649", "EAST MIDLANDS CROSSROADS CARING FOR CARERS",
+              registerdate="22/12/1995", postcode="NG5 1AP"),
+        _ccew("1005208", "REDBRIDGE CROSSROADS CARING FOR CARERS",
+              registerdate="24/10/1991", removeddate="21/04/2020", postcode="RM6 4XH"),
+    ]
+    ch_row = _company("02647932", company_name,
+                      normalisedname=company_name.upper().replace(" - ", " "),
+                      registerdate="23/09/1991", removeddate="17/03/2020")
+    cqc_row = make_cqc_row(uid="GB-CQC-1-119227578", id_in_source="1-119227578",
+                           organisationname="Redbridge Crossroads - Caring for Carers",
+                           normalisedname="REDBRIDGE CROSSROADS CARING FOR CARERS",
+                           companyid="02647932", charitynumber="1005208")
+    files = [
+        write_input_data_to_tmp_file(ccew_rows, [], SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([ch_row], [], SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([cqc_row], [], SUB_SPINE_CSV_FIELDS + ['charitynumber']),
+    ]
+    sameas = _write_sameas(tmp_path, [("GB-CHC-1005208", "GB-CHC-1051649", MERGER_SOURCE)])
+    return process_csvs_to_build_spine(files, sameas_file=sameas,
+                                       oscr_links_file=_empty_links(tmp_path))
+
+
+def test_company_follows_its_transferred_charity_into_the_final_recipient(tmp_path):
+    main_orgs = _crossroads_build(tmp_path)
+
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1051649']
+    assert main_orgs.merged_uid_aliases == {'GB-COH-02647932': 'GB-CHC-1051649'}
+    links = {(r['uid'], r['orgB_uid'], r['match_type']) for r in _rows(match_csv)}
+    assert ('GB-CHC-1051649', 'GB-CHC-1005208', 'ftc') in links
+    assert ('GB-CHC-1051649', 'GB-COH-02647932', 'merge via bridge') in links
+    # the bridging CQC record sits on the final recipient too, with its own match types
+    assert ('GB-CHC-1051649', 'GB-CQC-1-119227578', 'companyid - cqc') in links
+    assert ('GB-CHC-1051649', 'GB-CQC-1-119227578', 'name - care') in links
+    assert not [r for r in _rows(match_csv) if r['uid'] == '']
+
+
+def test_company_does_not_follow_when_the_evidence_would_not_have_merged_it(tmp_path):
+    # same evidence test as an ordinary bridge merge: a differently named company cited
+    # by the CQC record (a trustee company, say) stays a separate main record
+    main_orgs = _crossroads_build(
+        tmp_path, company_name="Redbridge Crossroads Corporate Trustee Limited")
+
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1051649', 'GB-COH-02647932']
+    assert not [r for r in _rows(match_csv) if r['match_type'] == 'merge via bridge']
+
+
+def test_company_following_its_charity_is_under_the_r1_switch(tmp_path, monkeypatch):
+    # With R1 off the old row-order rule still puts 1005208 under 1051649 in this
+    # two-charity chain, but the company is not carried along with it.
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R1')
+    main_orgs = _crossroads_build(tmp_path)
+
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1051649', 'GB-COH-02647932']
+    assert not [r for r in _rows(match_csv) if r['match_type'] == 'merge via bridge']
+
+
 # ---- R3: Find that Charity correction list ---------------------------------
 
 def _write_corrections(tmp_path, rows):

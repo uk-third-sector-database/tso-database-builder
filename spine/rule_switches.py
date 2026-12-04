@@ -19,7 +19,8 @@ DISABLE_ENV_VAR = 'SPINE_DISABLE_RULES'
 # off permanently.
 RULES = {
     'R1': (True, "Merger chains: the main record of a chain of Register-of-Mergers "
-                 "transfers is the FINAL recipient charity"),
+                 "transfers is the FINAL recipient charity; a record that bridge "
+                 "evidence pairs with a transferring charity follows it there"),
     'R2': (True, "Charity Commission register wins on company numbers (handler level, "
                  "CCEW only)"),
     'R3': (True, "Find that Charity correction list (spine/corrections/"
