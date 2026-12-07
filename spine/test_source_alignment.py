@@ -431,3 +431,90 @@ def test_ch_society_record_is_deferred_to_fca_deregistration():
     # the exception belongs to the Companies House comparison only
     other = _compare_source("OSCR", {"GB-COH-IP17815R"}, final_spine, parents)
     assert other.fca_deferred_links == ()
+
+
+def test_in_memory_check_agrees_with_the_file_based_check(tmp_path):
+    from spine.release_io import read_str_csv
+    from spine.source_alignment import check_source_alignment_frames
+
+    spine, matches, ccew, oscr, ccni, companies_house = make_sources(tmp_path)
+    sources = dict(ccew=ccew, oscr=oscr, ccni=ccni,
+                   companies_house=companies_house)
+
+    from_files = check_source_alignment(spine=spine, matches=matches, **sources)
+    from_frames = check_source_alignment_frames(
+        spine_frame=read_str_csv(spine), matches_frame=read_str_csv(matches),
+        spine=spine, matches=matches, **sources)
+
+    assert from_frames == from_files
+
+
+def test_ch_status_reader_parses_only_the_three_needed_columns(tmp_path):
+    from spine.source_alignment import read_companies_house_status
+
+    path = tmp_path / "CH.all.csv"
+    write_csv(
+        path,
+        ("uid", "organisationname", "SIC", "iteration", "removeddate"),
+        ({"uid": "GB-COH-00000001", "organisationname": "A, B", "SIC": "1",
+          "iteration": "07/2026", "removeddate": ""},),
+    )
+
+    frame = read_companies_house_status(path)
+
+    assert sorted(frame.columns) == ["iteration", "removeddate", "uid"]
+    assert active_companies_house_uids(path) == {"GB-COH-00000001"}
+
+    write_csv(path, ("uid", "iteration"), ({"uid": "x", "iteration": "2022"},))
+    with pytest.raises(SourceAlignmentInputError, match="removeddate"):
+        active_companies_house_uids(path)
+
+
+def test_deliberately_unpublished_records_are_not_unresolved(tmp_path):
+    from spine.source_alignment import _compare_source, format_report
+
+    paths = make_sources(tmp_path)
+    kwargs = dict(spine=paths[0], matches=paths[1], ccew=paths[2],
+                  oscr=paths[3], ccni=paths[4], companies_house=paths[5])
+
+    plain = check_source_alignment(**kwargs)
+    withheld = check_source_alignment(
+        **kwargs, withheld_uids={"GB-CHC-999", "GB-CHC-1"})
+
+    by_source = {result.source: result for result in withheld.results}
+    assert plain.unresolved_count == 1
+    assert withheld.unresolved_count == 0
+    assert by_source["CCEW"].withheld_source_uids == ("GB-CHC-999",)
+    # a record that IS in the spine is still checked in full
+    assert ("GB-CHC-1", "GB-CHC-1") in by_source["CCEW"].false_removed_links
+    assert "1 active record(s) deliberately not published" in format_report(withheld)
+    assert "deliberately not published" not in format_report(plain)
+
+    result = _compare_source(
+        "Companies House", {"GB-COH-1", "GB-COH-2"}, {"GB-COH-1": ""}, {},
+        frozenset({"GB-COH-2"}))
+    assert result.unresolved_source_uids == ()
+    assert result.withheld_source_uids == ("GB-COH-2",)
+
+
+def test_cli_reads_the_filter_by_products(tmp_path):
+    paths = make_sources(tmp_path)
+    excluded = tmp_path / "TSCS_spine.excluded.csv"
+    write_csv(excluded, ("uid",), ({"uid": "GB-COH-77"},))
+    prefilter = tmp_path / "TSCS_spine.matches.prefilter.csv"
+    write_csv(prefilter, ("uid", "orgA_uid", "orgB_uid"), (
+        {"uid": "GB-COH-77", "orgA_uid": "GB-COH-77", "orgB_uid": "GB-CHC-999"},
+    ))
+    args = ["--spine", str(paths[0]), "--matches", str(paths[1]),
+            "--ccew", str(paths[2]), "--oscr", str(paths[3]),
+            "--ccni", str(paths[4]), "--companies-house", str(paths[5])]
+
+    out, err = io.StringIO(), io.StringIO()
+    assert main(args + ["--excluded", str(excluded)], stdout=out, stderr=err) == 2
+    assert "must be given together" in err.getvalue()
+
+    out = io.StringIO()
+    main(args + ["--excluded", str(excluded),
+                 "--prefilter-matches", str(prefilter)], stdout=out, stderr=err)
+    assert "Total unresolved active source UIDs: 0" in out.getvalue()
+    assert "deliberately not published" in out.getvalue()

@@ -1,9 +1,9 @@
 
 from datetime import datetime
-import pandas as pd
 
 from .base import DataHandler,fix_dates_set,stable_data_key
 from .base_definitions import sub_spine_entry_creator,extra_csv_entry_creator
+from .extra_rows import merge_extra_rows as _merge_extra_rows
 nulls = (None, '', [], {}, ())
 
 exclude_filters = {
@@ -223,74 +223,8 @@ class OSCRDataHandler(DataHandler):
             return new_extras_rows
         
         def merge_extra_rows(new_extra_rows, extra_rows, key_field="uid"):
-            """
-            Merge extra_rows into new_extra_rows without losing data.
-            Rows are merged if possible, otherwise kept as separate rows.
-            Multiple rows per uid are allowed.
-            """
-
-            def clean(v):
-                if v in ("", None) or pd.isna(v):
-                    return None
-                return str(v).strip()
-
-            def is_compatible(r1, r2):
-                """
-                True if r1 and r2 can be merged without losing or overwriting info.
-                (Shared keys must either match or one must be empty)
-                """
-                for k in sorted(set(r1) | set(r2)):
-                    v1 = clean(r1.get(k))
-                    v2 = clean(r2.get(k))
-
-                    if v1 is not None and v2 is not None and v1 != v2:
-                        return False
-                return True
-
-            def merged_row(r1, r2):
-                """
-                Merge two compatible rows, preferring non-empty values.
-                """
-                merged = {}
-
-                for k in sorted(set(r1) | set(r2)):
-                    v1 = clean(r1.get(k))
-                    v2 = clean(r2.get(k))
-
-                    merged[k] = v1 if v1 is not None else v2 if v2 is not None else ""
-
-                return merged
-
-            # Work on a copy so we don't mutate external list
-            result = list(new_extra_rows)
-
-            for e in extra_rows:
-                if not any(clean(v) for v in e.values()):
-                    continue
-                
-                uid = e.get(key_field)
-                if not uid:
-                    # No uid → just append
-                    result.append(e)
-                    continue
-
-                placed = False
-
-                for i, r in enumerate(result):
-                    if r.get(key_field) != uid:
-                        continue
-
-                    if is_compatible(r, e):
-                        new_r = merged_row(r, e)
-
-                        result[i] = new_r
-                        placed = True
-                        break
-
-                if not placed:
-                    result.append(e)
-
-            return result        
+            '''shared implementation in handler/extra_rows.py; OSCR merges rows that share a uid'''
+            return _merge_extra_rows(new_extra_rows, extra_rows, key_field)
                 
 
 

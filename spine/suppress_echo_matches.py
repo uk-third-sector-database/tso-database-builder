@@ -33,12 +33,10 @@ build-spine, in either order with seed-supplementary:
         <prior_release>/TSCS_spine.matches.csv
 '''
 
-import csv
 import os
-import tempfile
 from collections import Counter
 
-from spine.seed_supplementary import read_csv_rows
+from spine.release_io import frame_rows, read_matches, rows_frame, write_rows_to_temp
 
 ECHO_MATCH_TYPE = 'companyid - id_in_source'
 
@@ -88,31 +86,25 @@ def partition_echo_rows(built_header, built_rows, prior_header, prior_rows,
     return kept, suppressed, counts
 
 
-def _write_atomic(path, header, rows):
-    out_dir = os.path.dirname(os.path.abspath(path))
-    fd, tmp_path = tempfile.mkstemp(suffix='.csv', dir=out_dir)
-    try:
-        with os.fdopen(fd, 'w', newline='', encoding='utf-8') as f:
-            writer = csv.writer(f)
-            writer.writerow(header)
-            writer.writerows(rows)
-    except BaseException:
-        os.remove(tmp_path)
-        raise
-    return tmp_path
-
-
-def suppress_echo_matches(built_matches_csv, prior_matches_csv):
-    '''Reads both files, partitions, and atomically replaces the built matches
-    file, keeping the original as <name>.preecho.csv and the suppressed rows
-    as <name>.suppressed-echo.csv.'''
-
-    built_header, built_rows = read_csv_rows(built_matches_csv)
-    prior_header, prior_rows = read_csv_rows(prior_matches_csv)
-
+def suppress_echo_frames(built_matches, prior_matches,
+                         built_name='built', prior_name='prior'):
+    '''In-memory step: takes the built and prior matches text tables;
+    returns (kept_table, suppressed_table, counts).'''
+    built_header, built_rows = frame_rows(built_matches)
+    prior_header, prior_rows = frame_rows(prior_matches)
     kept, suppressed, counts = partition_echo_rows(
         built_header, built_rows, prior_header, prior_rows,
-        built_matches_csv, prior_matches_csv)
+        built_name, prior_name)
+    return (rows_frame(built_header, kept),
+            rows_frame(built_header, suppressed), counts)
+
+
+def write_suppressed_matches(built_matches_csv, kept, suppressed, counts):
+    '''Atomically replaces the built matches file with the kept rows,
+    keeping the original as <name>.preecho.csv and the suppressed rows as
+    <name>.suppressed-echo.csv.'''
+    header, kept_rows = frame_rows(kept)
+    _, suppressed_rows = frame_rows(suppressed)
 
     backup = built_matches_csv.replace('.csv', '.preecho.csv')
     if os.path.exists(backup):
@@ -122,8 +114,12 @@ def suppress_echo_matches(built_matches_csv, prior_matches_csv):
             're-run.' % backup)
     sidecar = built_matches_csv.replace('.csv', '.suppressed-echo.csv')
 
-    tmp_sidecar = _write_atomic(sidecar, built_header, suppressed)
-    tmp_main = _write_atomic(built_matches_csv, built_header, kept)
+    tmp_sidecar = write_rows_to_temp(sidecar, header, suppressed_rows)
+    try:
+        tmp_main = write_rows_to_temp(built_matches_csv, header, kept_rows)
+    except BaseException:
+        os.remove(tmp_sidecar)
+        raise
     try:
         os.replace(tmp_sidecar, sidecar)
         os.replace(built_matches_csv, backup)
@@ -139,5 +135,16 @@ def suppress_echo_matches(built_matches_csv, prior_matches_csv):
           'as their pair\'s sole evidence); prior file had %(prior)s rows.'
           % counts)
     print('suppress-echo-matches: wrote %s rows to %s (original kept as %s, '
-          'suppressed rows in %s)' % (len(kept), built_matches_csv, backup, sidecar))
+          'suppressed rows in %s)' % (len(kept_rows), built_matches_csv, backup, sidecar))
+
+
+def suppress_echo_matches(built_matches_csv, prior_matches_csv):
+    '''Reads both files, partitions, and atomically replaces the built matches
+    file, keeping the original as <name>.preecho.csv and the suppressed rows
+    as <name>.suppressed-echo.csv.'''
+
+    kept, suppressed, counts = suppress_echo_frames(
+        read_matches(built_matches_csv), read_matches(prior_matches_csv),
+        built_matches_csv, prior_matches_csv)
+    write_suppressed_matches(built_matches_csv, kept, suppressed, counts)
     return counts

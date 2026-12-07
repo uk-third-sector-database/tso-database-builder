@@ -19,6 +19,14 @@ Paths are resolved relative to this builder directory unless absolute.
 The script expects raw inputs under ../raw_data. Set PYTHON_BIN to override the
 interpreter; by default it uses .tso/Scripts/python.exe when present, otherwise
 python3.
+
+Steps 1-3 (preprocessing) run side by side, because each reads and writes only
+its own register's files. Everything after that - the source sub-spines,
+linking, and `cli.py post-build` (classification, carry-forward, echo
+suppression, the publish filter and the two release checks) - is run by
+rebuild_from_preprocessed.sh, which also writes OUTPUT_DIR/rebuild.log and
+OUTPUT_DIR/timings.tsv. Set SPINE_JOBS to let that many of step 4's ten
+process-source calls run at once (default 1).
 EOF
 }
 
@@ -41,6 +49,7 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
         PYTHON_BIN="python3"
     fi
 fi
+export PYTHON_BIN
 
 export PYTHONUTF8=1
 export PYTHONHASHSEED="${PYTHONHASHSEED:-0}"
@@ -73,6 +82,11 @@ if [[ ! -d "$RAW_DATA_DIR" ]]; then
     exit 2
 fi
 
+if [[ -e "$OUTPUT_DIR" ]]; then
+    echo "ERROR: output directory already exists; use a new clean staging path: $OUTPUT_DIR" >&2
+    exit 2
+fi
+
 BUILD_LOCK_DIR="$RAW_DATA_DIR/.tscs-spine-build.lock"
 if ! mkdir "$BUILD_LOCK_DIR" 2>/dev/null; then
     echo "ERROR: another build may be preprocessing the shared raw-data directory." >&2
@@ -80,94 +94,69 @@ if ! mkdir "$BUILD_LOCK_DIR" 2>/dev/null; then
     echo "If no build is running, remove that empty stale lock directory and retry." >&2
     exit 2
 fi
-trap 'rmdir "$BUILD_LOCK_DIR" 2>/dev/null || true' EXIT
+PREPROCESS_LOG_DIR="$(mktemp -d)"
+trap 'rmdir "$BUILD_LOCK_DIR" 2>/dev/null || true; rm -rf "$PREPROCESS_LOG_DIR"' EXIT
 
-if [[ -e "$OUTPUT_DIR" ]]; then
-    echo "ERROR: output directory already exists; use a new clean staging path: $OUTPUT_DIR" >&2
-    exit 2
-fi
-mkdir -p "$OUTPUT_DIR"
-
-SPINE_INPUTS=(
-    "$OUTPUT_DIR/ccew.spine.csv"
-    "$OUTPUT_DIR/oscr.spine.csv"
-    "$OUTPUT_DIR/ccni.spine.csv"
-    "$OUTPUT_DIR/mutuals.spine.csv"
-    "$OUTPUT_DIR/CH_all.spine.csv"
-    "$OUTPUT_DIR/CoOps.spine.csv"
-    "$OUTPUT_DIR/ScotHousingReg.spine.csv"
-    "$OUTPUT_DIR/SocialHousingEngland.spine.csv"
-    "$OUTPUT_DIR/CareInspectScot.spine.csv"
-    "$OUTPUT_DIR/CQC.spine.csv"
+# Steps 1-3: five independent preprocessing calls, run side by side. Each one's
+# output is held in its own file and printed in the usual step order afterwards.
+PREPROCESS_NAMES=(
+    "step1-registers"
+    "step2-companies-house"
+    "step3-ccni"
+    "step3-oscr"
+    "step3-ccew"
 )
-OUTPUT_BASE="$OUTPUT_DIR/TSCS_spine"
+PREPROCESS_TITLES=(
+    "Step 1/10: preprocess register snapshots"
+    "Step 2/10: preprocess Companies House"
+    "Step 3/10: preprocess charity registers (ccni)"
+    "Step 3/10: preprocess charity registers (oscr)"
+    "Step 3/10: preprocess charity registers (ccew)"
+)
+PREPROCESS_PIDS=()
 
-echo "Step 1/10: preprocess register snapshots"
-"$PYTHON_BIN" handler/preprocess.py
+start_preprocess() {
+    local name="$1"; shift
+    "$@" > "$PREPROCESS_LOG_DIR/$name.log" 2>&1 &
+    PREPROCESS_PIDS+=("$!")
+}
 
-echo "Step 2/10: preprocess Companies House"
-"$PYTHON_BIN" cli.py preprocess-ch "$RAW_DATA_DIR/CH.all.csv"
+echo "Steps 1-3/10: preprocess register snapshots, Companies House and charity registers (side by side)"
+start_preprocess "step1-registers"       "$PYTHON_BIN" handler/preprocess.py
+start_preprocess "step2-companies-house" "$PYTHON_BIN" cli.py preprocess-ch "$RAW_DATA_DIR/CH.all.csv"
+start_preprocess "step3-ccni"            "$PYTHON_BIN" cli.py process-charity-source ccni
+start_preprocess "step3-oscr"            "$PYTHON_BIN" cli.py process-charity-source oscr
+start_preprocess "step3-ccew"            "$PYTHON_BIN" cli.py process-charity-source ccew
 
-echo "Step 3/10: preprocess charity registers"
-"$PYTHON_BIN" cli.py process-charity-source ccni
-"$PYTHON_BIN" cli.py process-charity-source oscr
-"$PYTHON_BIN" cli.py process-charity-source ccew
+preprocess_status=0
+for i in "${!PREPROCESS_PIDS[@]}"; do
+    job_status=0
+    wait "${PREPROCESS_PIDS[$i]}" || job_status=$?
+    echo "${PREPROCESS_TITLES[$i]}"
+    cat "$PREPROCESS_LOG_DIR/${PREPROCESS_NAMES[$i]}.log"
+    if (( job_status != 0 )); then
+        echo "ERROR: ${PREPROCESS_TITLES[$i]} failed with exit status $job_status" >&2
+        if (( preprocess_status == 0 )); then
+            preprocess_status="$job_status"
+        fi
+    fi
+done
+if (( preprocess_status != 0 )); then
+    echo "ERROR: preprocessing failed; the later steps were not run." >&2
+    exit "$preprocess_status"
+fi
 
-echo "Step 4/10: create the ten source sub-spines"
-"$PYTHON_BIN" cli.py process-source CompaniesHouse "$RAW_DATA_DIR/CH.all.csv" "$OUTPUT_DIR/CH_all.spine.csv"
-"$PYTHON_BIN" cli.py process-source CareInspScot "$RAW_DATA_DIR/CareInspectScot.all.csv" "$OUTPUT_DIR/CareInspectScot.spine.csv"
-"$PYTHON_BIN" cli.py process-source CQC "$RAW_DATA_DIR/CareQualityCommission.all.csv" "$OUTPUT_DIR/CQC.spine.csv"
-"$PYTHON_BIN" cli.py process-source CoOps "$RAW_DATA_DIR/co_ops.all.csv" "$OUTPUT_DIR/CoOps.spine.csv"
-"$PYTHON_BIN" cli.py process-source Mutuals "$RAW_DATA_DIR/mutuals.all.csv" "$OUTPUT_DIR/mutuals.spine.csv"
-"$PYTHON_BIN" cli.py process-source SocialHousingEng "$RAW_DATA_DIR/SocialHousingEng.all.csv" "$OUTPUT_DIR/SocialHousingEngland.spine.csv"
-"$PYTHON_BIN" cli.py process-source ScotHousingReg "$RAW_DATA_DIR/ScotHousingReg.all.csv" "$OUTPUT_DIR/ScotHousingReg.spine.csv"
-"$PYTHON_BIN" cli.py process-source CCEW "$RAW_DATA_DIR/ccew.all.csv" "$OUTPUT_DIR/ccew.spine.csv"
-"$PYTHON_BIN" cli.py process-source CCNI "$RAW_DATA_DIR/ccni.all.csv" "$OUTPUT_DIR/ccni.spine.csv"
-"$PYTHON_BIN" cli.py process-source OSCR "$RAW_DATA_DIR/oscr.all.csv" "$OUTPUT_DIR/oscr.spine.csv"
+# Sub-spines, linking and post-build (which includes the publish filter and
+# both release checks): one shared step list, kept in
+# rebuild_from_preprocessed.sh (it creates OUTPUT_DIR).
+bash "$SCRIPT_DIR/rebuild_from_preprocessed.sh" \
+    --code-dir "$SCRIPT_DIR" \
+    --raw-dir "$RAW_DATA_DIR" \
+    --prior-release "$PRIOR_RELEASE_DIR" \
+    --out "$OUTPUT_DIR" \
+    --ccew-current "$CCEW_CURRENT_CSV" \
+    --oscr-current "$OSCR_CURRENT_CSV" \
+    --ccni-current "$CCNI_CURRENT_CSV" \
+    --jobs "${SPINE_JOBS:-1}"
 
-echo "Step 5/10: link sources in the method-defining precedence order"
-"$PYTHON_BIN" cli.py build-spine "${SPINE_INPUTS[@]}" -o "$OUTPUT_BASE" 2>&1 \
-    | tee "$OUTPUT_DIR/build_spine.out"
-
-echo "Step 6/10: verify every input UID is represented"
-"$PYTHON_BIN" cli.py check-spine "${SPINE_INPUTS[@]}" -o "$OUTPUT_BASE"
-
-echo "Step 7/10: build the SIC-code lookup"
-"$PYTHON_BIN" cli.py build-sic-codes-list \
-    "$RAW_DATA_DIR/CH.all.csv" \
-    "$OUTPUT_BASE.matches.csv" \
-    "$OUTPUT_BASE.SIC_codes.csv"
-
-echo "Step 8/10: add civil-society classifications"
-"$PYTHON_BIN" cli.py add-cso-type \
-    "$OUTPUT_BASE.spine.csv" \
-    "$OUTPUT_BASE.SIC_codes.csv"
-
-echo "Step 9/10: carry forward historical supplementary values"
-"$PYTHON_BIN" cli.py seed-supplementary \
-    "$OUTPUT_BASE.supplementary.csv" \
-    "$OUTPUT_BASE.spine.csv" \
-    "$OUTPUT_BASE.matches.csv" \
-    "$PRIOR_RELEASE_DIR/TSCS_spine.supplementary.csv"
-
-echo "Step 10/10: suppress bootstrap-echo match rows"
-"$PYTHON_BIN" cli.py suppress-echo-matches \
-    "$OUTPUT_BASE.matches.csv" \
-    "$PRIOR_RELEASE_DIR/TSCS_spine.matches.csv"
-
-echo "Release validation"
-"$PYTHON_BIN" cli.py validate-release "$OUTPUT_DIR" 2>&1 \
-    | tee "$OUTPUT_DIR/release-validation.txt"
-
-echo "Population source-alignment validation"
-"$PYTHON_BIN" -m spine.source_alignment \
-    --spine "$OUTPUT_BASE.spine.csv" \
-    --matches "$OUTPUT_BASE.matches.csv" \
-    --ccew "$CCEW_CURRENT_CSV" \
-    --oscr "$OSCR_CURRENT_CSV" \
-    --ccni "$CCNI_CURRENT_CSV" \
-    --companies-house "$RAW_DATA_DIR/CH.all.csv" 2>&1 \
-    | tee "$OUTPUT_DIR/source-alignment.txt"
-
-echo "SUCCESS: validated build staged in $OUTPUT_DIR"
 echo "Next: update and render the guidance, then run: $PYTHON_BIN cli.py prepare-release (see RUNBOOK section 5)."

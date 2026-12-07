@@ -14,10 +14,20 @@ not an attempt to reproduce the affected v1.0 subtype values.
 Do not reorder the subtype rules: classification uses sequential masking
 (first matching rule wins), so rule order is part of the method.
 
-cso_type (4 categories):
-  - Charity: orgs from CCEW, OSCR, or CCNI (and not CIC)
+Which registers count: a main record stands for a group of linked records -
+itself plus every record the matches file links to it (the rows whose ``uid``
+is the main record's uid). The register tests below look at the registers of
+the WHOLE group, not only the main record's own ``source_register``. Before
+December 2026 only the main record's own register was used, so a Companies
+House main record that had absorbed a co-operative, a registered society or
+a registered housing provider was typed "Other" (and could then be subtyped
+Dormant or Property Management and withheld from publication).
+
+cso_type (4 categories, first match wins):
   - CIC: any org flagged is_cic == True
-  - Co-operative / Mutual: orgs from Co-operatives or Mutuals Public Register
+  - Charity: any record in the group is from CCEW, OSCR, or CCNI
+  - Co-operative / Mutual: any record in the group is from Co-operatives or
+    the Mutuals Public Register
   - Other: everything else
 
 cso_subtype (15 categories):
@@ -30,26 +40,111 @@ cso_subtype (15 categories):
     Other Company Limited By Guarantee (residual).
 """
 
+import os
+from typing import Dict, FrozenSet, Optional
+
 import numpy as np
 import pandas as pd
 
+from spine.release_io import (
+    read_matches,
+    read_sic,
+    read_spine_for_classification,
+    write_spine,
+)
 
-def add_cso_type(spine: pd.DataFrame) -> pd.DataFrame:
-    """Add cso_type column using vectorized conditions."""
-    is_cic = spine["is_cic"]
-    src = spine["source_register"]
+CHARITY_REGISTERS = frozenset({
+    "Charity Commission for England and Wales",
+    "Scottish Charity Register",
+    "Charity Commission for Northern Ireland",
+})
+COOP_REGISTERS = frozenset({"Co-operatives", "Mutuals Public Register"})
+HOUSING_REGISTERS = frozenset(
+    {"Social Housing England", "Scottish Housing Regulator"}
+)
 
-    charity_sources = {
-        "Charity Commission for England and Wales",
-        "Scottish Charity Register",
-        "Charity Commission for Northern Ireland",
+# The matches file names each record's register by a short source code; the
+# spine names it in full (``source_register``). This is the translation.
+MATCH_SOURCE_REGISTERS = {
+    "ccew": "Charity Commission for England and Wales",
+    "OSCR": "Scottish Charity Register",
+    "ccni": "Charity Commission for Northern Ireland",
+    "CH": "Companies House",
+    "CoOps": "Co-operatives",
+    "mutuals": "Mutuals Public Register",
+    "scottishhousingregulator": "Scottish Housing Regulator",
+    "socialhousingengland": "Social Housing England",
+    "careinspectoratescot": "Care Inspectorate Scotland",
+    "carequalitycommission": "Care Quality Commission",
+}
+
+# uid sets, one per register family: the main records whose group of linked
+# records includes at least one record from that family.
+GroupRegisters = Dict[str, FrozenSet[str]]
+
+NO_LINKED_RECORDS: GroupRegisters = {
+    "charity": frozenset(), "coop": frozenset(), "housing": frozenset(),
+}
+
+
+def group_registers(matches: pd.DataFrame) -> GroupRegisters:
+    """Which main records have a charity, co-operative/mutual or housing
+    register record linked to them.
+
+    ``matches`` is the matches table (text cells). Only rows with a filled-in
+    ``uid`` count: those are the records merged into that main record. Rows
+    with a blank ``uid`` are looser associations between two separate
+    organisations and are ignored. A source code that is not in
+    ``MATCH_SOURCE_REGISTERS`` stops the run rather than being skipped.
+    """
+    linked = matches[matches["uid"].astype(str).str.strip() != ""]
+    records = pd.concat(
+        [
+            linked[["uid", "orgA_source"]].set_axis(["uid", "source"], axis=1),
+            linked[["uid", "orgB_source"]].set_axis(["uid", "source"], axis=1),
+        ],
+        ignore_index=True,
+    )
+    unknown = sorted(set(records["source"]) - set(MATCH_SOURCE_REGISTERS))
+    if unknown:
+        raise ValueError(
+            "add-cso-type: the matches file uses source code(s) with no "
+            "known register name: %s" % ", ".join(repr(u) for u in unknown))
+    register = records["source"].map(MATCH_SOURCE_REGISTERS)
+
+    def mains_with(registers) -> FrozenSet[str]:
+        return frozenset(records.loc[register.isin(registers), "uid"])
+
+    return {
+        "charity": mains_with(CHARITY_REGISTERS),
+        "coop": mains_with(COOP_REGISTERS),
+        "housing": mains_with(HOUSING_REGISTERS),
     }
-    coop_sources = {"Co-operatives", "Mutuals Public Register"}
+
+
+def _in_group(spine: pd.DataFrame, registers, linked_uids) -> pd.Series:
+    """True where the main record itself, or a record linked to it, is from
+    one of ``registers``."""
+    return (spine["source_register"].isin(registers)
+            | spine["uid"].isin(linked_uids))
+
+
+def add_cso_type(
+    spine: pd.DataFrame, groups: Optional[GroupRegisters] = None
+) -> pd.DataFrame:
+    """Add cso_type column using vectorized conditions.
+
+    ``groups`` is the result of ``group_registers``; without it only the main
+    record's own register is used.
+    """
+    if groups is None:
+        groups = NO_LINKED_RECORDS
+    is_cic = spine["is_cic"]
 
     conditions = [
         is_cic,
-        src.isin(charity_sources),
-        src.isin(coop_sources),
+        _in_group(spine, CHARITY_REGISTERS, groups["charity"]),
+        _in_group(spine, COOP_REGISTERS, groups["coop"]),
     ]
     choices = ["CIC", "Charity", "Co-operative / Mutual"]
 
@@ -58,18 +153,26 @@ def add_cso_type(spine: pd.DataFrame) -> pd.DataFrame:
 
 
 def add_cso_subtype(
-    spine: pd.DataFrame, sic_primary: pd.DataFrame
+    spine: pd.DataFrame,
+    sic_primary: pd.DataFrame,
+    groups: Optional[GroupRegisters] = None,
 ) -> pd.DataFrame:
     """Add cso_subtype column using vectorized conditions.
 
     For Charity, CIC, Co-operative / Mutual: subtype == type.
-    For Other: disaggregate using SIC + name patterns.
+    For Other: disaggregate using SIC + name patterns. The Housing
+    Association rule also fires when any record in the main record's group
+    is from a housing regulator's register (``groups``, see
+    ``group_registers``).
     """
+    if groups is None:
+        groups = NO_LINKED_RECORDS
     # Join SIC data
     spine = spine.merge(sic_primary[["uid", "primary_sic", "sic_div"]], on="uid", how="left")
 
     name_upper = spine["organisationname"].fillna("").str.upper()
-    src = spine["source_register"]
+    in_housing_register = _in_group(
+        spine, HOUSING_REGISTERS, groups["housing"])
     sic = spine["primary_sic"]
     div = spine["sic_div"]
     is_other = spine["cso_type"] == "Other"
@@ -87,7 +190,7 @@ def add_cso_subtype(
             "Housing Association",
             unclassified
             & (
-                src.isin({"Social Housing England", "Scottish Housing Regulator"})
+                in_housing_register
                 | name_upper.str.contains(
                     r"HOUSING ASSOCIATION|HOUSING SOCIETY|ALMSHOUSE",
                     na=False,
@@ -97,14 +200,25 @@ def add_cso_subtype(
         ),
         # Dormant Company
         ("Dormant Company", unclassified & (sic == 99999)),
-        # Property Management Company
+        # Property Management Company. Owner decisions (December 2026):
+        # community land trusts and residents', tenants' and community
+        # associations never get this subtype, whatever their SIC code or
+        # other name words. Otherwise a division-68 SIC code or a
+        # property-style name is enough, whatever the SIC division.
         (
             "Property Management Company",
             unclassified
+            & ~name_upper.str.contains(
+                r"COMMUNITY LAND TRUST|\bCLT (?:LTD|LIMITED)\b"
+                r"|(?:RESIDENT|TENANT)['\u2019]?S['\u2019]? ASSOCIATION"
+                r"|TENANTS (?:AND|&) RESIDENTS|COMMUNITY ASSOCIATION",
+                na=False,
+                regex=True,
+            )
             & (
                 (div == 68)
                 | name_upper.str.contains(
-                    r"MANAGEMENT COMPANY|MANAGEMENT LIMITED|\bRTM\b|RIGHT TO MANAGE|FREEHOLD|COMMONHOLD|RESIDENTS ASSOCIATION|ESTATE MANAGEMENT",
+                    r"MANAGEMENT COMPANY|MANAGEMENT LIMITED|\bRTM\b|RIGHT TO MANAGE|FREEHOLD|COMMONHOLD|ESTATE MANAGEMENT",
                     na=False,
                     regex=True,
                 )
@@ -221,29 +335,18 @@ def prepare_primary_sic(sic_raw: pd.DataFrame) -> pd.DataFrame:
     ]
 
 
-def add_cso_type_to_spine(spine_path: str, sic_path: str, out_path: str = None) -> None:
-    """Read the built spine and SIC codes file, append cso_type and
-    cso_subtype, and write the result.
+def classify_spine(
+    spine: pd.DataFrame, sic_raw: pd.DataFrame, matches: pd.DataFrame
+) -> pd.DataFrame:
+    """Append cso_type and cso_subtype to a spine table held in memory.
 
-    If out_path is not given the spine file is rewritten in place, which
-    is how the published release was produced.
+    ``spine`` is the built spine as read by
+    ``release_io.read_spine_for_classification``; ``sic_raw`` is the SIC
+    lookup as read by ``release_io.read_sic``; ``matches`` is the built
+    matches table as read by ``release_io.read_matches`` (it says which
+    records are linked to each main record). Returns the classified table.
     """
-    if out_path is None:
-        out_path = spine_path
-
-    print("Loading spine...")
-    spine = pd.read_csv(spine_path, low_memory=False)
-    print(f"  {len(spine):,} rows, {len(spine.columns)} columns")
-
-    print("Loading SIC codes...")
-    sic_raw = pd.read_csv(
-        sic_path,
-        low_memory=False,
-        dtype={"uid": str, "SIC": str},
-        keep_default_na=False,
-    )
-    print(f"  {len(sic_raw):,} rows")
-
+    groups = group_registers(matches)
     # Extract the first five-digit SIC-2007 code per uid. Legacy four-digit
     # codes are retained in the lookup but are not valid inputs to these rules.
     sic_primary = prepare_primary_sic(sic_raw)
@@ -253,18 +356,69 @@ def add_cso_type_to_spine(spine_path: str, sic_path: str, out_path: str = None) 
 
     # Classify
     print("Classifying cso_type...")
-    spine = add_cso_type(spine)
+    spine = add_cso_type(spine, groups)
 
     print("Classifying cso_subtype...")
-    spine = add_cso_subtype(spine, sic_primary)
+    spine = add_cso_subtype(spine, sic_primary, groups)
 
     # Print distributions
     print("\ncso_type distribution:")
     print(spine["cso_type"].value_counts().sort_index())
     print(f"\ncso_subtype distribution:")
     print(spine["cso_subtype"].value_counts().sort_index())
+    return spine
 
-    # Write back
+
+def write_classified_spine(spine: pd.DataFrame, out_path: str) -> None:
+    """Write the classified spine (same writer whichever command calls it)."""
     print(f"\nWriting {len(spine):,} rows to {out_path}...")
-    spine.to_csv(out_path, index=False)
+    write_spine(spine, out_path)
     print("Done.")
+
+
+def default_matches_path(spine_path) -> Optional[str]:
+    """The matches file that sits beside a spine file named
+    ``<base>.spine.csv`` (``<base>.matches.csv``), or None if the spine file
+    is not named that way."""
+    spine_path = os.fspath(spine_path)
+    suffix = ".spine.csv"
+    if not spine_path.endswith(suffix):
+        return None
+    return spine_path[:-len(suffix)] + ".matches.csv"
+
+
+def add_cso_type_to_spine(spine_path: str, sic_path: str, out_path: str = None,
+                          matches_path: str = None) -> None:
+    """Read the built spine, the SIC codes file and the matches file, append
+    cso_type and cso_subtype, and write the result.
+
+    If out_path is not given the spine file is rewritten in place, which
+    is how the published release was produced. If matches_path is not given
+    the matches file beside the spine (``<base>.matches.csv``) is used; the
+    run stops if there is none, because classifying without it would
+    silently fall back to the main record's own register.
+    """
+    if out_path is None:
+        out_path = spine_path
+    if matches_path is None:
+        matches_path = default_matches_path(spine_path)
+        if matches_path is None or not os.path.exists(matches_path):
+            raise FileNotFoundError(
+                "add-cso-type: no matches file found beside %s; give its "
+                "path (--matches on the command line)" % spine_path)
+
+    print("Loading spine...")
+    spine = read_spine_for_classification(spine_path)
+    print(f"  {len(spine):,} rows, {len(spine.columns)} columns")
+
+    print("Loading SIC codes...")
+    sic_raw = read_sic(sic_path)
+    print(f"  {len(sic_raw):,} rows")
+
+    print("Loading matches...")
+    matches = read_matches(
+        matches_path, usecols=["uid", "orgA_source", "orgB_source"])
+    print(f"  {len(matches):,} rows")
+
+    spine = classify_spine(spine, sic_raw, matches)
+    write_classified_spine(spine, out_path)

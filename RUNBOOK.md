@@ -13,6 +13,11 @@ Read this alongside:
 - The published guidance:
   https://uk-third-sector-database.github.io/guidance/tcss-organisation-register-guidance.html
 
+**v1.4 (December 2026) readers:** the changes in that release — ten
+linkage rules, the classification change, the publish filter, the faster
+build and the partial-rebuild command — are described in one place, §7.
+Open items for the next version are in §8.
+
 ## 1. How the pipeline fits together
 
 ```
@@ -58,6 +63,13 @@ selected current charity-register snapshots for the population
 source-alignment gate; when given these paths the script runs both release
 validations automatically at the end of the build. The steps below explain
 what each stage does and what can go wrong.
+
+Since v1.4 the script runs everything after linking (steps 6–10 below, the
+new publish filter and the two release checks) as one command,
+`python cli.py post-build`, and a second script,
+`rebuild_from_preprocessed.sh`, rebuilds from the prepared register files
+without repeating steps 1–3 (§7.6–7.7). The step descriptions below still
+hold: the individual commands exist and give the same result.
 
 ## 2. Environment
 
@@ -521,6 +533,112 @@ automatically):
      act on. Only organisations that actually hold the number on a qualifying
      Companies House or Mutuals record are matched now.
 
+   **Removal dates for FCA societies (v1.3.1, commit `0ba034e`).** Not a
+   match rule but a rule for the removal date, added in v1.3.1. An
+   organisation is normally shown as removed only when every record
+   combined into it is removed. For a society that rule misfired: its
+   Companies House society-number record (`IP`, `RS`, `SP`, `SR`, `NP`,
+   `NR`, `NO`) is never dissolved by Companies House, and Co-operatives UK
+   rarely records an ending, so 1,525 societies the FCA had deregistered
+   were still shown as active in v1.3 (defect note:
+   `NOTE-2026-09-22-society-removal-dates-suppressed.md`). Now, when the
+   lead record is an FCA Mutuals Public Register society with a
+   deregistration date, linked records that still look live do not keep it
+   active. One exception: a link to an ordinary Companies House company
+   does keep it active, because that usually means the society converted
+   into a company (owner decisions, 22–23 September 2026). In the v1.3.1
+   rebuild 1,510 societies gained a removal date and 15 were held active by
+   an ordinary company; nothing but `removeddate` changed. The
+   source-alignment check treats the Companies House society-number records
+   inside such a society as answered by the FCA (856 records), in the same
+   way that `CE` records are answered by the Charity Commission.
+
+   **Match rules changed in v1.4.** Rules R1–R10 and five new match types:
+   see §7.2.
+
+   **Match rules changed in v1.3.2.** One addition and three adjustments
+   that go with it; the rest of the rule set is unchanged. Defect note:
+   `enhancements/mpr-coh-merge-issue-2026-10-19.md`; QA record:
+   `docs/spine-docs/qa-rebuild-2026-10/spine-v1.3.2-society-numbers-2026-10-19.md`
+   in the cso-spine project.
+
+   - **`society number - companies house`** links a Companies House
+     registered-society record to the Mutuals Public Register (FCA) society
+     with the same society number. Until v1.3.2 no rule compared society
+     numbers — both handlers keep the number in `id_in_source` and leave
+     `companyid` blank — so the pair was linked only when the Find that
+     Charity same-as table happened to list it, and in v1.3.1 several hundred
+     societies were held as two spine organisations. Three Companies House
+     number forms qualify (`fca_number_from_ch_number()`):
+
+     | Companies House form | FCA number | Example |
+     |---|---|---|
+     | `IP` + digits + `R` | digits, leading zeros dropped, + `R` | `IP27793R` → `27793R`; `IP09904R` → `9904R` |
+     | `IP` + six digits | digits, leading zeros dropped, + `R` | `IP032442` → `32442R` |
+     | `RS` + digits | digits, leading zeros dropped, no `R` | `RS009808` → `9808` |
+
+     Number 0 is excluded (`IP000000` is an FCA test society). Other society
+     prefixes (`SP`, `NP`, `SR`, `NR`, `NO`) and other shapes are not used,
+     because only these three forms map one-to-one. The link rests on the
+     number alone (owner decision): names are not compared, since most
+     name differences between the two records are typos or renames of the
+     same society. The FCA society survives (Mutuals loads before Companies
+     House) and the Companies House record's name and address go to the
+     supplementary file. A society already folded into a charity is reached
+     through that charity, but only an organisation that holds the Mutuals
+     record itself is matched (a bare `9808` can be another register's
+     number). The rule only fills gaps, and stays silent in two cases:
+
+     1. **The record's own same-as links already name a `GB-MPR` uid.**
+        Older `RS` numbers often correspond to `nnnnR` on the FCA side
+        (`RS009788` is FCA `9788R`), which the same-as table knows and the
+        number form cannot; without this guard the number could pick an
+        unrelated society `9788`.
+     2. **A real Companies House register date is later than the FCA
+        society's removal date.** Society numbers are reused: `IP02805R`,
+        registered 1994, is not FCA `2805R`, removed 1985. Placeholder dates
+        (below) do not count as real here.
+
+     The type is treated as register-declared identifier evidence for the
+     bridge-merge policy, like `companyid - coop mutual`, and sits beside it
+     in `MATCHTYPE_ORDER`.
+
+   - **Linkage-table redirect, limited to this rule.** A Companies House
+     society record absorbed by the new rule never becomes a spine row, so a
+     Find that Charity or OSCR linkage row that names it is now resolved to
+     the organisation holding it (`MainOrgList.absorbed_uid_holders`, beside
+     the bridge-merge alias map). The redirect deliberately covers records
+     absorbed by this rule only. A candidate build that redirected links to
+     *every* absorbed record produced 172 unrelated consolidations (some from
+     errors in the same-as data) and split 5 organisations, because the
+     redirected links added candidates that `charityno - cqc` cannot see and
+     that stop a bridge merge (which needs exactly two). The broad redirect
+     is deferred to the next main release.
+
+   - **`name - housing` ignores names borrowed through the new rule.** For
+     both housing registers, a name carried only by a record joined by
+     `society number - companies house` does not make an organisation a
+     candidate. Case: FCA 7826 GGHTHP Limited holds Companies House
+     `RS007826` TORUS62 LIMITED (7826 transferred to Torus62 Limited, FCA
+     7973, in 2019); on that borrowed name the housing record Torus62 became
+     a third candidate and cancelled the bridge merge of charity 1158510 with
+     FCA 7973. Names from records joined by any other rule still count: they
+     are good evidence of a rename or a Ltd/Limited variant, and a candidate
+     build that ignored all borrowed names split Clyde Valley, Dunedin Canmore
+     and Coin Street. Whether borrowed names should count in general is
+     deferred to the next main release.
+
+   - **Placeholder register dates never beat a real date.** Companies House
+     gives its registered-society records dummy incorporation dates —
+     `01/01/1981` on 27% of them (against 1 of 427,625 ordinary companies)
+     and `01/01/1900` — and their FCA twins are almost all registered
+     earlier. When the earliest register date across an organisation's
+     records is taken, these two dates on a Companies House society-number
+     record are used only if no real date exists
+     (`CH_SOCIETY_PLACEHOLDER_REGISTER_DATES`). Ordinary companies carrying
+     the same dates are unaffected. In v1.3.2 this corrected 1,493 register
+     dates; FCA society rows dated `01/01/1900` fell from 1,298 to 0.
+
    **Keep the two match-type lists in step.** `MATCHTYPE_ORDER` in
    `spine/build_public_spine.py` (which sets rule precedence) and
    `MATCH_TYPES` in `spine/release.py` (the values release validation will
@@ -559,6 +677,8 @@ automatically):
    from the prior release gave 1,112,618 supplementary rows (of v1.0's
    872,084 prior rows, 463,220 were already present in the fresh build and
    1,516 belong to organisations no longer represented in the release).
+   v1.3.2 (19 October 2026): 704,444 built plus 410,121 seeded gave
+   1,114,565.
 10. `python3 cli.py suppress-echo-matches ../public_spine_data/TSCS_spine.matches.csv <prior_release>/TSCS_spine.matches.csv`
     Removes bootstrap-echo `companyid - id_in_source` rows from the fresh
     matches file. Because `bootstrap-base-files` back-fills CCEW/CCNI
@@ -579,7 +699,8 @@ automatically):
     the same 40,467 rows from its 177,045-row pre-echo file, keeping
     136,578. (Earlier notes quoting 40,427 / 131,699 or 40,428 / 135,682
     describe superseded artifacts.) The v1.3 rebuild of 17 September removed
-    41,122 rows from its 180,984-row pre-echo file, keeping 139,862.
+    41,122 rows from its 180,984-row pre-echo file, keeping 139,862; the
+    v1.3.2 rebuild of 19 October removed 41,122 of 181,843, keeping 140,721.
 
 ## 5. Validating a build before release
 
@@ -626,13 +747,19 @@ Additional checks:
   against the most recent release (v1.0, March 2026: 770,923 spine rows;
   872,084 supplementary; 125,624 matches; 668,280 SIC rows. v1.1,
   July 2026: 783,606 spine rows, of which 386,122 active; 1,108,256
-  supplementary; 135,794 matches; 474,843 SIC rows. v1.2, July 2026
-  (current): 782,995 spine rows, of which 385,515 active; 1,108,831
+  supplementary; 135,794 matches; 474,843 SIC rows. v1.2, July 2026:
+  782,995 spine rows, of which 385,515 active; 1,108,831
   supplementary; 136,578 matches; 474,843 SIC rows; full tables in the
-  guidance. v1.3, September 2026 — spine rows / active / supplementary /
-  matches / SIC rows: 781,176 / 384,096 / 1,112,618 / 139,862 /
-  474,842). Large unexplained swings in any cell mean stop and
-  investigate.
+  guidance. Spine rows / active / supplementary / matches / SIC rows for
+  v1.3, September 2026: 781,176 / 384,096 / 1,112,618 / 139,862 /
+  474,842; v1.3.1, September 2026: 781,176 / 382,586 / 1,112,294 /
+  139,862 / 474,842; v1.3.2, October 2026 (current once published, under
+  the same download filename): 780,314 / 381,727 / 1,114,565 / 140,721 /
+  474,842; v1.4, December 2026: 716,228 /
+  330,149 / 1,094,501 /
+  143,148 / 411,010 — the large fall in
+  spine and SIC rows is the publish filter, §7.4). Large unexplained swings
+  in any cell mean stop and investigate.
 - uid conventions: every spine uid starts GB-CHC/GB-COH/GB-SC/GB-MPR/
   GB-NIC/GB-COOP/GB-SHPE/GB-SHR; GB-CIS and GB-CQC appear only in matches.
 - Update the guidance page (schema, counts, changelog, download-date
@@ -652,8 +779,9 @@ line against the release it replaces:
 python spine/compare_releases.py <prior_release_dir> <new_staging_dir> <out_dir>
 ```
 
-Both directories must hold the four release CSVs, and nothing else is read,
-so the comparison is reproducible from published artefacts alone. It writes
+Both directories must hold the four release CSVs. Nothing else is needed,
+so the comparison is reproducible from published artefacts alone; the one
+optional extra is the publish filter's log of withheld records (below). It writes
 `delta-report.md` plus supporting CSVs into `<out_dir>`:
 
 1. **Headline counts** — the four files, the active/removed split and
@@ -691,6 +819,28 @@ so the comparison is reproducible from published artefacts alone. It writes
    (`ni-charity-company-absorptions.csv`, `ni-charities-multi-company.csv`,
    `ni-charities-revived.csv`).
 
+Two points changed in v1.4:
+
+- **The "New match types introduced by this release" table is now
+  correct.** In v1.3.2 it listed types that already existed and left out
+  the genuinely new one, because it worked from a fixed list. It is now
+  worked out from the two matches files themselves (commit `f35d0a2`).
+- **Withheld records are no longer reported as LOST.** The publish filter
+  (§7.4) deliberately leaves tens of thousands of companies out of the
+  release, and none of them reappears in the matches file. If the new
+  directory holds the filter's log — `internal/TSCS_spine.excluded.csv` in
+  a packaged release, or `TSCS_spine.excluded.csv` in a build folder — the
+  comparison reads it and gives those organisations the status "withheld
+  by publish filter", with the reason in `spine-uids-removed.csv`. If the
+  pre-filter matches file (`TSCS_spine.matches.prefilter.csv`) sits beside
+  the log, an organisation that had been absorbed into a withheld record
+  gets the same status, with "absorbed into withheld record <uid>" as its
+  reason; without that file only withheld main records count. LOST is
+  then reserved for departures that nothing explains, which is still the
+  thing to chase. (The first v1.4 comparison, run before this change,
+  showed 63,220 LOST; all were withheld records.) Without the log — every
+  release before v1.4 — the comparison behaves as before.
+
 Keep the report and its CSVs with the release record. The adjudication is
 the evidence that every count movement was intended rather than merely
 tolerated.
@@ -711,8 +861,9 @@ depend on the hash seed. Acceptance was completed on 19 July 2026: two
 complete builds under `PYTHONHASHSEED=0` and `1` produced byte-identical
 copies of all four release CSVs and all twenty per-source outputs, and the
 full test suite (194 tests at the time; now 200) passed under each seed.
-The four canonical files of the current release (v1.2, published 20 July
-2026) are:
+The tables below give the four canonical files' row counts and hashes for
+each release; v1.4 (the last table) is the latest. The release current at
+the time of that acceptance (v1.2, published 20 July 2026):
 
 | File | Logical rows | SHA-256 |
 |---|---:|---|
@@ -744,6 +895,31 @@ The equivalent v1.3 table — four logical row counts and SHA-256 hashes:
 | `TSCS_spine.supplementary.csv` | 1,112,618 | `3ecc1e4e16f7fb0549be69b231097cd2217de11895ac30ea518562931233c757` |
 | `TSCS_spine.SIC_codes.csv` | 474,842 | `7088679d373200a14858bddc9f7bd6fe0a1cd71fc8317d455f37c896f409e025` |
 
+The v1.3.2 table (build `code/rebuild-v1.3.2c-2026-10-19/`, from
+`release-validation.txt`; the SIC file is byte-identical to v1.3):
+
+| File | Logical rows | SHA-256 |
+|---|---:|---|
+| `TSCS_spine.spine.csv` | 780,314 | `8f9046277a1796a027b62d4b577342aef267a9fa2c5c277f03b71d05a5bd15f6` |
+| `TSCS_spine.matches.csv` | 140,721 | `e0bd37a7179db8f48e155e22f5020eb329f871981f64303b923051b1b22aef72` |
+| `TSCS_spine.supplementary.csv` | 1,114,565 | `98241d503a6a49bb84a300a2e79aea125a0bc31a18ed2bf554b5a13465e33dab` |
+| `TSCS_spine.SIC_codes.csv` | 474,842 | `7088679d373200a14858bddc9f7bd6fe0a1cd71fc8317d455f37c896f409e025` |
+
+v1.3.2 was built under `PYTHONHASHSEED=0` and again under `1`; the four
+release CSVs were byte-identical.
+
+The v1.4 table (build `data/output/spine-v1.4-recovery/scratchpad/builds/v1.4-rc5/`, from
+`release-validation.txt`; packaged on 4 December 2026 in
+`data/output/release-v1.4-Dec2026/` — note: releases are now kept under
+`data/output/`, not `code/`):
+
+| File | Logical rows | SHA-256 |
+|---|---:|---|
+| `TSCS_spine.spine.csv` | 716,228 | `037756d359eb7911456ec3c097f261b5ddffbf398b4d5a8b1c53688cd23d0467` |
+| `TSCS_spine.matches.csv` | 143,148 | `e4d623707195288141d92f6a79e03d1038280442b3f8813aacf73f55805bc11b` |
+| `TSCS_spine.supplementary.csv` | 1,094,501 | `a14b296c5b07706ed04db5df2e499400c898e8cfb3f3b6ee7266689f41ce89af` |
+| `TSCS_spine.SIC_codes.csv` | 411,010 | `79ddc6be70bcfe2912af045d279f637d91cf75dfd5d55f8d1626a86ea892c860` |
+
 After promoting the four CSVs into `../public_spine_data/`, re-hash them
 and compare against this table (or the signed hashes of whichever release
 is current).
@@ -761,10 +937,17 @@ python cli.py prepare-release <staging_dir> \
     <path>/LICENCE.txt <new_package_dir>
 ```
 
+New releases go in `data/output/release-<version>/` (for example
+`data/output/release-v1.4-Dec2026/`), not under `code/`; use that as
+`<new_package_dir>`.
+
 It re-validates the four CSVs, checks that the guidance HTML carries the
 release's headline counts, copies exactly the seven payload files into a
 new directory (refusing to overwrite), and writes a deterministic
-transport ZIP. Archive alongside the package: the release-validation and
+transport ZIP. Since v1.4 it also copies the unfiltered build files and
+the list of withheld records into an `internal/` sub-folder of the package
+directory, when they are present beside the release files; these are not
+in the ZIP and must not be published (§7.4). Archive alongside the package: the release-validation and
 source-alignment reports, the frozen raw-input hash list, and the QA
 sign-off. (There is currently no machine-readable release manifest — do
 not refer to one; those four artefacts are the release record.)
@@ -879,3 +1062,399 @@ while the charity remains registered: the link to the dissolved company is histo
 correct. An earlier sample shown during the session mistakenly included pairs that also
 carried a Find That Charity link (e.g. Drumcree Community Trust); those were already in
 v1.2 and are not "new" links.
+
+## 7. v1.4 (December 2026)
+
+v1.4 is built from the same July 2026 register downloads as v1.2–v1.3.2.
+Nothing new was downloaded; what changed is how records are combined, how
+organisations are classified, which records are published, and how long a
+build takes. Figures headed "final build" are from the fifth trial build
+(`v1.4-rc5`, all ten rules on); the "release candidate 1" figures are from the first trial build
+(`v1.4-rc1`, 3 December 2026) and are given only as a guide to size.
+
+### 7.1 What changed and why
+
+Three things prompted the release:
+
+1. **Notes from projects that use the Spine**, each describing organisations
+   held twice or combined wrongly. They are kept in this repository:
+   `handoff-2026-09-29-cqc-providers-multiple-main-records.md`,
+   `handoff-2026-11-28-salvation-army-trustee-company.md`,
+   `NOTE-2026-11-12-numbered-shelf-companies-sic-94110.md`,
+   `matches-identifiers-resolving-to-multiple-uids.md`,
+   `enhancements/decelerator-signups-missing-postcodes-and-coop-duplicates-2026-10-21.md`
+   and, one folder up,
+   `../handoff-2026-12-03-homeless-oxfordshire-wrong-consolidation.md`.
+2. **The owner's decision to stop publishing records that are not civil
+   society organisations in any useful sense**: dormant companies, property
+   (flat) management companies and batches of numbered shelf companies.
+3. **Build time.** A rebuild from the prepared register files took about 29
+   minutes; rules could not sensibly be tried one at a time at that speed.
+
+Headline effect, v1.3.2 → v1.4: main records 780,314 →
+716,228 (active 330,149, removed
+386,079); match rows 140,721 → 143,148;
+supplementary rows 1,114,565 → 1,094,501; SIC rows
+474,842 → 411,010. Almost all of the fall in main records is
+the publish filter of §7.4 (61,566 records withheld); the
+linkage rules of §7.2 fold a further 2,543 records into
+organisations that are still present (2,543 is the gross figure; the net
+fall is 2,520, because 23 charities became main records in their own
+right).
+
+### 7.2 The linkage rules R1–R10
+
+Each rule has a code and an on/off switch. The switches are defined in one
+place, `spine/rule_switches.py`; every rule is on by default. To measure one
+rule's effect, switch it off for a single run by setting the environment
+variable `SPINE_DISABLE_RULES` (a setting read by the build when it starts)
+to a comma-separated list of codes, e.g. `SPINE_DISABLE_RULES=R4` or
+`SPINE_DISABLE_RULES=R6,R7`. The build log lists which rules were on.
+
+| Rule | What it does | New match type | Records affected (final build) | Release candidate 1 |
+|---|---|---|---:|---:|
+| R1 | Charity merger chains: the final recipient is the main record | — | 8 merger chains whose main record moved to the final recipient, plus 41 companies that followed their charity there | — |
+| R2 | Charity Commission register wins on company numbers | — | 86 company numbers removed from Charity Commission records (not match rows) | 86 |
+| R3 | Find That Charity correction list | — | 2 | — |
+| R4 | Blank main postcode filled from the record's own other addresses | — | 4,041 | 4,039 |
+| R5 | Co-operatives UK record with the same name and postcode as one other record | `name - coop` | 18 | 18 |
+| R6 | Trustee company folded into its charity | `name - trustee company` | 113 | 112 |
+| R7 | Charity and company named together by a care provider, with supporting evidence | `charity and company numbers - cqc` | 12 | 13 |
+| R8 | Community interest company that converted to a charitable incorporated organisation | `cic converted to cio` | 405 | 405 |
+| R9 | Company number stated in the charity's own accounts | `companyid - accounts regex` | 1,853 | 1,853 |
+| R10 | In a group of linked charities, an active charity is the main record | — | 15 groups (62 records) | not in rc1 |
+
+In more detail:
+
+- **R1 — merger chains.** The Find That Charity same-as table includes
+  transfers recorded in the Charity Commission's Register of Mergers. Where
+  charity A transferred into B and B later into C, the build used to be able
+  to leave an intermediate or even a removed charity as the main record. The
+  main record of a chain is now the **final recipient**. This is the fix for
+  Homeless Oxfordshire (charity 297806), which had been absorbed into the
+  removed Oxford Homeless Medical Fund (1093336) and so could not be found
+  by name in the main file.
+  *Follow-on under the same switch:* **a company that a bridge merge pairs
+  with a transferring charity follows that charity into the final
+  recipient.** Example: company 02647932 is paired with charity 1005208
+  (a Crossroads carers' charity), which transferred into 1051649; the
+  company now sits with 1051649 too. This was built and checked as
+  release candidate 2 (40 fewer main records than candidate 1) and approved
+  by the owner.
+- **R2 — Charity Commission company numbers.** The company number a charity
+  carries now comes from the July 2026 Charity Commission register where it
+  gives one, in preference to the number in the reconstructed base file of
+  §3.1.1 (which was back-filled from an earlier release's links and can
+  carry numbers the Commission no longer publishes). This is the only rule applied when the register is read
+  (`handler/ccew.py`, step 4) rather than at linking.
+- **R3 — correction list.** `spine/corrections/ftc_link_corrections.csv`
+  lists Find That Charity links known to be wrong, with the correction. The
+  first entry is a pair of transposed charity numbers (802834 / 802384). Add
+  a line to this file when a wrong link is confirmed; do not edit the
+  downloaded table.
+- **R4 — postcode fill.** A main record whose register address has no
+  postcode takes one from the record's own supplementary address rows.
+  Nothing is borrowed from another organisation. (Raised by the Decelerator
+  study: eight sign-up charities could not be placed in a local authority.)
+- **R5 — Co-operatives UK name rule.** A Co-operatives UK record with no
+  link to anything is folded into a record on another register when the
+  cleaned name and the postcode are identical, exactly one such record
+  exists, and it is the only such co-op for that record. Pairs with the same
+  name at a *different* postcode are left alone (see §8).
+- **R6 — trustee company.** A company with TRUSTEE(S) in its name is folded
+  into a charity when its name, less the words TRUSTEE / CORPORATE / COMPANY
+  / CO / INCORPORATED / CORPORATION, is the charity's name (or that name
+  less a closing TRUST / CHARITY / FUND / FOUNDATION), the two share a
+  postcode, and the company pairs with exactly one charity in this way. The
+  charity stays the main record. Prompted by The Salvation Army and its
+  trustee company (00259322), under whose number large contracts are
+  published.
+- **R7 — charity and company named by a care provider.** A Care Quality
+  Commission provider record gives both a charity number and a company
+  number. The two are folded together only when something else supports it:
+  a shared postcode, or the same name apart from THE / LTD / LIMITED; and
+  only when the charity does not already hold a company. The charity stays
+  the main record. Pairs without that support stay separate, because care
+  providers often cite a related body (§8).
+- **R8 — CIC converted to CIO.** A charitable incorporated organisation and
+  a company that was a CIC (or that Companies House marks "converted /
+  closed") are folded together when (a) the names agree and the CIO was
+  registered on the day the company was removed, (b) the names agree and the
+  two dates are within 31 days, or (c) the names differ but the dates are
+  the same day, the postcode is shared and Companies House marks the company
+  converted / closed. For (a) and (b) each side must have only one
+  candidate. The CIO stays the main record.
+- **R9 — company numbers found in accounts.** See §7.5. The company whose
+  number the charity's accounts state is folded into the charity, exactly as
+  if the regulator had published the number. Nothing is merged when the
+  company is not in the build or already belongs to a different
+  organisation; those pairs are only logged.
+- **R10 — active charity first.** In a group of charities linked through
+  Find That Charity (including Register of Mergers links), the main record
+  is chosen in this order: a charity that is still registered beats a
+  removed one; then, if both are registered, an incorporated charity (one
+  with a company number, or a CIO) beats an unincorporated one; otherwise
+  as R1. R10 overrides R1 when R1's final recipient is
+  itself a removed charity. The purpose is the same as R1's: users search
+  the main file by name, so the name there should be the body that exists
+  today.
+  *Limit:* a SCIO (Scottish charitable incorporated organisation) cannot
+  count as incorporated, because the build holds no legal-form data from
+  OSCR (the Scottish charity regulator). *Result in the final build:* the
+  main record changed in 15 groups, covering 62 records; 13 of the 31
+  priority cases were resolved. What R10 leaves alone is in §8, items 9
+  and 10.
+
+R5–R9 fold one existing main record into another. All of them, and bridge
+merges, now do this through a single step (`absorb_main_record()` in
+`spine/build_public_spine.py`); `spine/pair_rules.py` only proposes the
+pairs. The five new match types are in both lists that must be kept in step
+(`MATCHTYPE_ORDER` and `release.MATCH_TYPES`, see step 5).
+
+**Known-case checks.** `spine/checks/known_cases.csv` lists real
+organisations whose treatment has been decided (first entry: Homeless
+Oxfordshire must be its own main record; Oxford Homeless Medical Fund must
+not be one). Release validation fails if a build breaks one. Add a line
+whenever a reported case is resolved, so it cannot quietly come back.
+
+### 7.3 Classification: every register in a merged group counts
+
+`cso_type` and `cso_subtype` used to be set from the main record's own
+register only. A society held under a Companies House main record was
+therefore "Other" even though the same organisation is on the Mutuals
+Public Register. Classification now looks at the source registers of
+**every** record linked to the main record. On the v1.3.2 files this moved
+1,124 organisations from Other to Co-operative / Mutual and 26 to Housing
+Association; in the final v1.4 build the figures are
+1,123 and 26.
+
+**Property Management Company subtype** (`spine/add_cso_type.py`). An
+otherwise unclassified company gets this subtype if its primary SIC code is
+in division 68 (real estate) or its name contains MANAGEMENT COMPANY,
+MANAGEMENT LIMITED, RTM, RIGHT TO MANAGE, FREEHOLD, COMMONHOLD or ESTATE
+MANAGEMENT. It is never given to community land trusts or to residents',
+tenants' or community associations, whatever their SIC code or other name
+words (owner's decision, December 2026; RESIDENTS ASSOCIATION is no longer
+one of the name words). Those bodies are therefore published: 1,653 records
+in v1.4 that would otherwise have been withheld (1,648 associations, 5
+community land trusts). The dormant test (SIC 99999) comes first, so a
+residents' association that reports itself as dormant stays withheld under
+the dormant rule.
+
+### 7.4 The publish filter: what is built but not published
+
+The build still keeps every organisation it finds. The last step before
+validation (`spine/publish_filter.py`, part 6 of 8 of `post-build`) then
+withholds three groups of main records from the published files:
+
+| Group | Rule | Withheld in v1.4 |
+|---|---|---:|
+| Dormant companies | `cso_subtype` is "Dormant Company" | 5,643 |
+| Property management companies | `cso_subtype` is "Property Management Company" | 55,773 |
+| Numbered shelf-company batches | see below | 161 records in 10 batches |
+| **Total** | | 61,566 |
+
+The three groups add up to 61,577, more than the total, because 11 records
+are both a shelf company and dormant or property management. The property
+management group excludes community land trusts and residents', tenants'
+and community associations, which never get that subtype (§7.3): 1,653
+records (1,648 associations, 5 community land trusts) are published that
+would otherwise have been withheld; those with SIC 99999 remain in the
+dormant group.
+
+A **shelf-company batch** is five or more Companies House companies that
+share a postcode and a name differing only by a number (`MWC 172 LTD` …
+`MWC 220 LTD`), were incorporated within 31 days of one another, have no
+link to any other record, and were all dissolved within three years of
+incorporation (owner's analysis of 12 November 2026).
+
+**A record linked to another register is never withheld for its subtype.**
+If the matches file links a main record to a record on a different register
+(a regulator's list, the co-operatives list), that is direct evidence of a
+real organisation, and it is published with whatever subtype it was given.
+In v1.4 this keeps five records (2 Dormant Company, 3 Property Management
+Company); they are the only records with those two subtypes in the
+published files. (The first trial build had six; the dormant company AUTISM
+LONDON, GB-COH-02669072, is now folded into charity GB-CHC-1156486 by the R1
+follow-on.)
+
+So that nothing published points at a withheld record, the filter also
+removes the match rows, supplementary rows and SIC rows that belong to it.
+The source-alignment check counts withheld companies as deliberately
+unpublished, not as missing.
+
+**Files kept for internal use.** In the build folder the filter leaves:
+
+- `TSCS_spine.{spine,matches,supplementary,SIC_codes}.prefilter.csv` — the
+  four files exactly as they were before filtering (the complete build);
+- `TSCS_spine.excluded.csv` — one line per withheld main record with the
+  reason (`subtype`, `shelf_batch` or both) and, for shelf companies, the
+  batch details.
+
+`prepare-release` copies these five files into an `internal/` sub-folder of
+the release folder. They are **not** in the ZIP and are not for
+publication. Keep the folder with the release record, for two purposes:
+
+1. *Review.* `TSCS_spine.excluded.csv` is the list to read when someone
+   asks why an organisation is not in the release; `compare_releases.py`
+   reads it too (§5).
+2. *Seeding the next build.* The next build carries historical names and
+   addresses forward from the prior release (step 9). Give it the
+   **unfiltered** files — a folder holding
+   `TSCS_spine.supplementary.prefilter.csv` and
+   `TSCS_spine.matches.prefilter.csv` copied under their published names —
+   so that the history of withheld organisations is not lost if the filter
+   rules later change.
+
+`post-build` refuses to run on files that have already been filtered.
+
+### 7.5 Company numbers read from charity accounts
+
+`enhancements/charity-company-numbers/find_company_numbers.py
+--jurisdiction ni|sc|chc` searches the text of charities' filed accounts for
+a company number, for charities that have no company link in the Spine
+(Northern Ireland, Scotland, England and Wales). One script replaces two
+earlier near-copies; on v1.3.1 it reproduces the original NI and SC results
+exactly. Each candidate number is checked against Companies House and
+graded high, review, medium or low (definitions in that folder's
+`README.md`).
+
+**Only the high grade is used by the build** (rule R9): the number is on
+the register, the wording around it is specific, and the company's name
+closely matches the charity's. On v1.3.2 that was 152 Northern Irish, 100
+Scottish and 1,959 English and Welsh links. The lists the build reads are
+in `spine/corrections/accounts_company_numbers/`; to refresh them, rerun the
+finder and copy the three `*_company_number_matches*.csv` files there, then
+rebuild from step 5.
+
+For England and Wales the finder can now take whichever is newer of the
+local copy of the accounts and the accounts API (commit `4189587`), but the
+full download for the 7,784 charities concerned has **not** been run; v1.4
+uses the local-only results (§8).
+
+### 7.6 Speed-ups
+
+The build was made faster without changing its output: after each change
+the four release files (and the per-register files) were compared with a
+baseline build and were identical byte for byte. A rebuild from the
+prepared register files fell from about 29 minutes to about 9.
+
+- Linking (step 5): about 818 → 406 seconds.
+- Reading the ten registers (step 4): 632 → 293 seconds when the ten are
+  read side by side (`--jobs 10`); the output is the same as reading them
+  one at a time.
+- Everything after linking is one command, `python cli.py post-build`,
+  which reads each large file once: about 308 → 245 seconds. It runs eight
+  parts in order: input check, SIC lookup, classification, carry-forward of
+  historical values, echo suppression, publish filter, release validation,
+  source alignment. These are old steps 6–10 and the two checks of §5, plus
+  the new filter; the individual commands still exist and give the same
+  result.
+
+One known inefficiency was deliberately left alone because removing it
+changed the order of rows in the output (§8, last item).
+
+### 7.7 Rebuilding part of the pipeline
+
+`spine_bash_script.sh` still runs everything (it now runs the independent
+preparation steps 1–3 side by side and hands over to the script below).
+When the prepared register files (`../raw_data/*.all.csv` and
+`oscr.linkage.csv`) are already in place, use:
+
+```
+./rebuild_from_preprocessed.sh --code-dir . --raw-dir ../raw_data \
+    --prior-release <prior_release_dir> --out <staging_dir> \
+    --ccew-current <ccew.csv> --oscr-current <oscr.csv> --ccni-current <ccni.csv> \
+    [--jobs 10] [--from-step 4|5|6]
+```
+
+It numbers its steps 4 (read the ten registers), 5 (linking) and 6
+(`post-build`), reads the prepared files without changing them, and writes
+`rebuild.log`, `timings.tsv` (seconds per step), `build_spine.out`,
+`release-validation.txt` and `source-alignment.txt` into the staging
+folder. It stops at the first step that fails.
+
+`--from-step` restarts part-way in an existing staging folder.
+**`--from-step 4` or `--from-step 5` now clears the leftover files of an
+earlier step 6 itself**, so either can be rerun into a folder that already
+holds a finished build. `--from-step 6` is only for a run where step 5
+finished and step 6 has not yet rewritten its files; step 6 changes the
+step 5 files in place, so to repeat it, restart from step 5.
+
+Which steps to rerun:
+
+| What changed | Rerun |
+|---|---|
+| A register download, or anything in `../raw_data` | the whole of `spine_bash_script.sh` (steps 1–3 rebuild the prepared files) |
+| How a register is read (`handler/`), including rule R2 | `--from-step 4` |
+| A linkage rule or its switch (R1, R3–R10), the correction list, the accounts company-number lists, bridge-merge policy | `--from-step 5` |
+| Classification, the publish filter, carry-forward, echo suppression, the known-case list, the validation checks | `--from-step 5` (step 6 cannot be repeated on its own) |
+| The prior release used for carry-forward | `--from-step 5` |
+| Guidance text only | no rebuild; rerun `prepare-release` |
+| Wanting to know what a build changed | no rebuild; `spine/compare_releases.py` (§5) |
+
+After any rebuild, run the delta comparison of §5 against v1.3.2 and read
+the "Spine uids removed" table: every departure should be absorbed or
+withheld, none LOST.
+
+## 8. Open items for the next version
+
+1. **Same-name twins (rule 1a).** 4,833 pairs of a charity and a company
+   with the same name and no link between them, which the accounts search
+   of §7.5 cannot reach. The rule was analysed alongside R6–R8 and
+   deliberately not applied in v1.4; it needs evidence beyond the name.
+2. **Identifiers that resolve to more than one main record.** 540
+   identifiers in the matches file (590 in v1.3.2) are linked to two or
+   more main records in the final v1.4 build, so a user who looks one up
+   cannot tell which organisation is meant. Most come from the rules that
+   match on name alone (`name - care`, `name - housing`,
+   `name - crossborder`) combined with Find That Charity links: 185 are
+   care-provider numbers (GB-CQC), 144 company numbers, 117 Scottish
+   charity numbers, 66 English housing-regulator numbers, 23 Care
+   Inspectorate Scotland numbers and 5 Charity Commission numbers.
+   Background: `matches-identifiers-resolving-to-multiple-uids.md`.
+3. **Three items carried over from v1.3.2** (step 5, "Match rules changed
+   in v1.3.2"):
+   - the broad redirect — resolving a same-as link that names *any*
+     absorbed record to the organisation that holds it (the trial produced
+     172 unrelated combinations and split 5 organisations);
+   - whether a name borrowed from an absorbed record should count for
+     `name - housing` in general;
+   - the 242 Companies House society records with no FCA twin.
+4. **CIC to CIO conversions from the Companies House filing history**
+   (owner's suggestion). R8 infers a conversion from names, dates and
+   postcodes. Companies House records the conversion itself as a filing
+   ("converted to a CIO"); reading the filing history would confirm the R8
+   pairs and find conversions where the name changed and the dates differ.
+5. **Co-operatives UK records with the same name at a different postcode.**
+   The 10 pairs listed as tier b in
+   `enhancements/decelerator-signups-missing-postcodes-and-coop-duplicates-2026-10-21.md`
+   are left as two organisations; R5 requires the same postcode.
+6. **Charity–company pairs named by a care provider and left separate.**
+   After R7, five charity–company pairs from
+   `handoff-2026-09-29-cqc-providers-multiple-main-records.md` remain two
+   organisations each: they are related bodies, not the same body. Decide
+   case by case whether any should be recorded as a relationship.
+7. **Company-number search on newer accounts.** The code to use newer
+   accounts from the API for 7,784 England and Wales charities is committed
+   (`4189587`); the download and search have not been run.
+8. **A write-then-reread step kept for identical output.** During linking,
+   supplementary information (`ExtraInfo`) is written to a file, sorted
+   (`sort_csv_by_field`) and read back. Doing this in memory would be
+   faster but changed the order of rows, so it was left as it is to keep
+   v1.4 comparable byte for byte with the baseline. Change it only together
+   with a full before/after comparison.
+9. **R10 across registers.** Nine Charity Commission main records sit over
+   an OSCR (Scottish) charity, e.g. 1001327 over SC039383. They are left as
+   they are, because R10 compares charities on the same register only.
+10. **R10 cannot separate two active, incorporated charities.** In nine
+    pairs both charities are active and incorporated, and the main record
+    is the newer charity number (e.g. 1127990 over 242766). R10 has no
+    further test to choose between them.
+11. **A leftover temporary folder after `prepare-release` fails.** If
+    Dropbox keeps its lock on the package's temporary folder for longer
+    than the 30 seconds `prepare-release` retries for, the clean-up that
+    follows (`shutil.rmtree(..., ignore_errors=True)` in
+    `spine/release.py`) silently leaves a hidden `.tmp` folder in the
+    output folder. Report the leftover folder to the user instead of
+    ignoring the failure.

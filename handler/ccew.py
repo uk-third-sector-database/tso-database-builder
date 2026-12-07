@@ -1,9 +1,12 @@
 
 from datetime import datetime
-import pandas as pd
 
-from .base import DataHandler,fix_dates_set,stable_data_key
+from functools import lru_cache
+
+from .base import DataHandler,fix_dates_set,stable_data_key,cached_strptime
 from .base_definitions import sub_spine_entry_creator,extra_csv_entry_creator
+from .extra_rows import merge_extra_rows as _merge_extra_rows
+from spine.rule_switches import rule_enabled
 nulls = (None, '', [], {}, ())
 
 exclude_filters = {
@@ -11,10 +14,99 @@ exclude_filters = {
 }
 
 
+@lru_cache(maxsize=200000)
+def _format_dmy(d):
+    '''dd/mm/yyyy text for a date, remembered per distinct date'''
+    return d.strftime('%d/%m/%Y')
+
+
+def normalise_company_number(value):
+    """Comparison form of a company number: no spaces, upper case, digits padded to
+    eight (SC/NI-style numbers to two letters + six digits); blank or all zeros -> ''.
+    Used only to decide whether two numbers are the same, never written out."""
+    s = str(value or '').strip().upper().replace(' ', '')
+    if not s or set(s) == {'0'}:
+        return ''
+    if s.isdigit():
+        return s.zfill(8)
+    if s[:2].isalpha() and s[2:].isdigit():
+        return s[:2] + s[2:].zfill(6)
+    return s
+
+
+def is_register_row(row):
+    """True for a row that came from a Charity Commission register extract and
+    describes the charity itself: its number carries the '-0' suffix. Rows from the
+    older base file carry the bare charity number."""
+    return str(row.get('id_in_source', '')).endswith('-0')
+
+
 class CCEWDataHandler(DataHandler):
     fileencoding='utf-8' #'Latin-1'
     tmp_fields = ["primary_name","primary_address","cqc_reg",'iteration']
-    
+
+    def __init__(self):
+        # Rule R2 (register wins on company numbers). Every register row with a
+        # company number is noted here as the file is read row by row (format_row),
+        # as {charity uid: (snapshot date, company number)} for the newest snapshot.
+        # combine_org_details_per_source() runs only after the whole file has been
+        # read, so by then this says which charity the register gives each number to.
+        self.register_company_numbers = {}
+        self._register_number_holders = None
+
+    def note_register_row(self, row):
+        """Remember the company number a register row gives its charity (rule R2)."""
+        if not is_register_row(row) or not row.get('companyid'):
+            return
+        snapshot = self.iteration_datetime(row.get('iteration', '')) or datetime.min
+        held = self.register_company_numbers.get(row['uid'])
+        if held is None or snapshot >= held[0]:
+            self.register_company_numbers[row['uid']] = (snapshot, row['companyid'])
+        self._register_number_holders = None
+
+    def register_number_holders(self):
+        """{company number (comparison form): set of charity uids the register gives
+        it to}, built once from the register rows noted so far."""
+        if self._register_number_holders is None:
+            holders = {}
+            for uid, (_, number) in self.register_company_numbers.items():
+                key = normalise_company_number(number)
+                if key:
+                    holders.setdefault(key, set()).add(uid)
+            self._register_number_holders = holders
+        return self._register_number_holders
+
+    def register_wins_company_number(self, uid, rows, base_number):
+        """Rule R2: the company number to publish for charity `uid`.
+
+        `base_number` is what the handler chose before this rule (the last non-blank
+        number among the charity's rows).
+          (a) If the charity's newest register row carries a company number, that
+              number is used, whatever the base file says.
+          (b) If the register row carries none, the base-file number is kept - UNLESS
+              the register gives that very number to a different charity, in which
+              case it is dropped (it belongs to the other charity).
+        A charity with no register row is left alone, and nothing but the company
+        number is touched: a blank register field never overrides anything, and
+        register dates are not used here.
+        """
+        register_rows = [r for r in rows if is_register_row(r)]
+        if not register_rows:
+            return base_number
+        newest = max(self.iteration_datetime(r.get('iteration', '')) or datetime.min
+                     for r in register_rows)
+        register_numbers = sorted({
+            r['companyid'] for r in register_rows
+            if r.get('companyid')
+            and (self.iteration_datetime(r.get('iteration', '')) or datetime.min) == newest})
+        if register_numbers:
+            return register_numbers[-1]
+        other_holders = self.register_number_holders().get(
+            normalise_company_number(base_number), set()) - {uid}
+        if base_number and other_holders:
+            return ''
+        return base_number
+
 
     def all_filters(self, row: dict) -> bool:
         # other filters?
@@ -28,10 +120,10 @@ class CCEWDataHandler(DataHandler):
         if not datestr:
             return ''
         try:
-            d = datetime.strptime(datestr,'%d%b%Y')
+            d = cached_strptime(datestr,'%d%b%Y')
         except:
             print('error with date',datestr)
-        return d.strftime('%d/%m/%Y')
+        return _format_dmy(d)
 
 
     def find_names(self, row) -> list:
@@ -68,6 +160,7 @@ class CCEWDataHandler(DataHandler):
         new_row["iteration"] = row['iteration']
 
         super().sort_address_fields(new_row)
+        self.note_register_row(new_row)
         return new_row
         
     def iteration_datetime(self,d):
@@ -75,9 +168,9 @@ class CCEWDataHandler(DataHandler):
             return None
         try:
             if len(d)==4:
-                iteration = datetime.strptime(d, "%Y")
+                iteration = cached_strptime(d, "%Y")
             else:
-                iteration = datetime.strptime(d, "%m/%Y")
+                iteration = cached_strptime(d, "%m/%Y")
         except ValueError:
             if d=='Other':
                 iteration = datetime(2000, 1, 1)
@@ -340,80 +433,8 @@ class CCEWDataHandler(DataHandler):
 
 
         def merge_extra_rows(new_extra_rows, extra_rows, key_field="normalisedname"):
-            """
-            Merge extra_rows into new_extra_rows without losing data.
-            Rows are merged if possible, otherwise kept as separate rows.
-            Multiple rows per normalisedname are allowed.
-            """
-
-            def clean(v):
-                if v in ("", None) or pd.isna(v):
-                    return None
-                return str(v).strip()
-
-            def is_compatible(r1, r2):
-                """
-                True if r1 and r2 can be merged without losing or overwriting info.
-                (Shared keys must either match or one must be empty)
-                """
-                for k in sorted(set(r1) | set(r2)):
-                    v1 = clean(r1.get(k))
-                    v2 = clean(r2.get(k))
-
-                    if v1 is not None and v2 is not None and v1 != v2:
-                        return False
-                return True
-
-            def merged_row(r1, r2):
-                """
-                Merge two compatible rows, preferring non-empty values.
-                """
-                merged = {}
-
-                for k in sorted(set(r1) | set(r2)):
-                    v1 = clean(r1.get(k))
-                    v2 = clean(r2.get(k))
-
-                    merged[k] = v1 if v1 is not None else v2 if v2 is not None else ""
-
-                return merged
-
-            # Work on a copy so we don't mutate external list
-            result = list(new_extra_rows)
-
-            for e in extra_rows:
-                if not any(clean(v) for v in e.values()):
-                    continue
-                
-                normalisedname = e.get(key_field)
-                if not normalisedname:
-                    # No normalisedname → just append
-                    result.append(e)
-                    continue
-
-                placed = False
-
-                for i, r in enumerate(result):
-                    if r.get(key_field) != normalisedname:
-                        continue
-
-                    if is_compatible(r, e):
-                        new_r = merged_row(r, e)
-
-                        #if new_r != r:
-                        #    print(f"\nMERGED for {normalisedname}")
-                        #    print(f"OLD: {r}")
-                        #    print(f"NEW: {new_r}")
-
-                        result[i] = new_r
-                        placed = True
-                        break
-
-                if not placed:
-                    #print(f"\nNEW ROW for {normalisedname}: {e}")
-                    result.append(e)
-
-            return result
+            '''shared implementation in handler/extra_rows.py; CCEW merges rows that share a normalisedname'''
+            return _merge_extra_rows(new_extra_rows, extra_rows, key_field)
 
         def check_for_old_data(subspine:dict,datarows:list[dict]):
             '''Called if umbrella row AND removed: find datafields from datarows
@@ -477,6 +498,9 @@ class CCEWDataHandler(DataHandler):
                 if var[0]: var[1].add(var[0])
 
 
+        if rule_enabled('R2'):
+            company_id = self.register_wins_company_number(uid, rows, company_id)
+
         if umbrella_charity_found: 
             # if there's an umbrella charity, we want to prioritise its name and details for the spine 
             umbrella_rows = source_id_dict[umbrella_id]
@@ -514,6 +538,12 @@ class CCEWDataHandler(DataHandler):
             entry['uid'] = uid
             entry['source'] = source
             entry['source_register'] = source_register
+
+        if rule_enabled('R2'):
+            # a removed charity's blank fields are refilled from its old rows above
+            # (check_for_old_data); a company number the register rule dropped must
+            # stay dropped
+            new_sub_spine_row['companyid'] = company_id
 
         return new_sub_spine_row,new_extra_rows
 

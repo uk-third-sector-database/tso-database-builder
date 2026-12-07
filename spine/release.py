@@ -12,6 +12,7 @@ import hashlib
 import re
 import shutil
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,6 +29,20 @@ GUIDANCE_HTML_FILENAME = "tcss-organisation-register-guidance.html"
 GUIDANCE_PDF_FILENAME = "tcss-organisation-register-guidance.pdf"
 LICENCE_FILENAME = "LICENCE.txt"
 TRANSPORT_ZIP_FILENAME = "TSCS_spine.release.zip"
+
+# The publish filter's by-products: the complete build before filtering and
+# the list of main records it removed. prepare-release copies them into an
+# "internal" sub-folder of the release directory so the unfiltered build
+# travels with the release it produced. They are never added to the ZIP and
+# are not part of the public payload.
+INTERNAL_DIRNAME = "internal"
+INTERNAL_FILENAMES: Tuple[str, ...] = (
+    "TSCS_spine.spine.prefilter.csv",
+    "TSCS_spine.matches.prefilter.csv",
+    "TSCS_spine.supplementary.prefilter.csv",
+    "TSCS_spine.SIC_codes.prefilter.csv",
+    "TSCS_spine.excluded.csv",
+)
 
 CSV_HEADERS: Mapping[str, Tuple[str, ...]] = {
     SPINE_FILENAME: (
@@ -99,10 +114,14 @@ SIC_RE = re.compile(r"^\d{4,5}$")
 CSO_TYPES = frozenset(
     {"Charity", "CIC", "Co-operative / Mutual", "Other"}
 )
+# "Dormant Company" and "Property Management Company" are still assigned by
+# the classification step but are normally not published: spine.publish_filter
+# removes those records. Its one exception is a main record that the matches
+# file links to a record on another register; only such a record may carry
+# either value in a release (WITHHELD_CSO_SUBTYPES), anything else fails
+# validation.
 OTHER_CSO_SUBTYPES = frozenset({
     "Housing Association",
-    "Dormant Company",
-    "Property Management Company",
     "Education Institution",
     "Sports Club",
     "Religious Organisation",
@@ -116,6 +135,9 @@ OTHER_CSO_SUBTYPES = frozenset({
 CSO_SUBTYPES = frozenset(
     {"Charity", "CIC", "Co-operative / Mutual"}
 ) | OTHER_CSO_SUBTYPES
+WITHHELD_CSO_SUBTYPES = frozenset(
+    {"Dormant Company", "Property Management Company"}
+)
 SPINE_SOURCE_REGISTERS = frozenset({
     "Charity Commission for England and Wales",
     "Scottish Charity Register",
@@ -134,11 +156,19 @@ MATCH_TYPES = frozenset({
     "name - cqc",
     "name - crossborder",
     "companyid - coop mutual",
+    "society number - companies house",
     "companyid - id_in_source",
     "name - housing",
     "name - care",
     "name - ni charity",
     "companyid - companyid",
+    # the v1.4 pair rules R5-R9 (spine/pair_rules.py): one main record folded into
+    # another after every register had been linked
+    "name - coop",
+    "name - trustee company",
+    "charity and company numbers - cqc",
+    "cic converted to cio",
+    "companyid - accounts regex",
     # not a match rule: records that two spine organisations were folded into one
     # because an incoming record matched both (build_public_spine.BRIDGE_MERGE_MATCH_TYPE)
     "merge via bridge",
@@ -158,6 +188,22 @@ SOURCE_UID_PREFIX: Mapping[str, str] = {
 }
 
 MAX_REPORTED_ERRORS = 100
+
+# Known-case checks: a short list of organisations whose presence (or absence)
+# as a main record has been confirmed by hand. validate-release checks every
+# release against it. Set to None to skip the check.
+KNOWN_CASES_PATH: Path | None = (
+    Path(__file__).resolve().parent / "checks" / "known_cases.csv"
+)
+KNOWN_CASES_HEADER = (
+    "uid",
+    "expected_present",
+    "expected_name",
+    "expected_postcode",
+    "note",
+)
+_YES = frozenset({"yes", "y", "true", "1"})
+_NO = frozenset({"no", "n", "false", "0"})
 
 
 class ReleaseValidationError(ValueError):
@@ -205,6 +251,10 @@ class PackageResult:
     payload_files: Tuple[Path, ...]
     transport_zip: Path | None
     validation: ValidationResult
+    # internal (not published) files copied to <output_dir>/internal, and the
+    # names of any that were not found beside the release files
+    internal_files: Tuple[Path, ...] = ()
+    internal_missing: Tuple[str, ...] = ()
 
 
 class _Problems:
@@ -282,6 +332,112 @@ def _csv_rows(
         problems.add(f"{path.name}: is not valid UTF-8: {exc}")
     except OSError as exc:
         problems.add(f"{path.name}: could not be read: {exc}")
+
+
+def _frame_rows(
+    filename: str,
+    frame,
+    expected_header: Sequence[str],
+    problems: _Problems,
+) -> Iterator[Tuple[int, Dict[str, str]]]:
+    """Yield the rows of a text table already in memory, numbered as the
+    logical rows of its file (the header is row 1) after checking the header.
+    """
+
+    header = [str(column) for column in frame.columns]
+    if header != list(expected_header):
+        problems.add(
+            f"{filename}: header is {header!r}; expected "
+            f"{list(expected_header)!r}"
+        )
+        return
+    for logical_row, values in enumerate(
+        frame.itertuples(index=False, name=None), start=2
+    ):
+        yield logical_row, dict(zip(expected_header, values))
+
+
+def _squash(value: str) -> str:
+    """Compare names and postcodes ignoring case and spacing differences."""
+
+    return " ".join(value.upper().split())
+
+
+def load_known_cases(path: Path | str) -> List[Dict[str, str]]:
+    """Read the known-case list; raises ValueError if it is not usable."""
+
+    path = Path(path)
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if tuple(reader.fieldnames or ()) != KNOWN_CASES_HEADER:
+            raise ValueError(
+                f"{path}: expected columns {list(KNOWN_CASES_HEADER)!r}, "
+                f"found {reader.fieldnames!r}"
+            )
+        cases = []
+        for line, row in enumerate(reader, start=2):
+            case = {key: (row[key] or "").strip() for key in KNOWN_CASES_HEADER}
+            flag = case["expected_present"].lower()
+            if not case["uid"] or flag not in _YES | _NO:
+                raise ValueError(
+                    f"{path}: line {line} needs a uid and an "
+                    f"expected_present of yes or no"
+                )
+            case["expected_present"] = "yes" if flag in _YES else "no"
+            cases.append(case)
+    return cases
+
+
+def check_known_cases(
+    cases: Sequence[Mapping[str, str]],
+    spine_records: Mapping[str, Tuple[str, str]],
+) -> List[str]:
+    """Return one plain-language message per failed known case.
+
+    *spine_records* maps the uid of each listed case that is a main record
+    to its (organisationname, postcode).
+    """
+
+    failures = []
+    for case in cases:
+        uid = case["uid"]
+        note = f" [{case['note']}]" if case.get("note") else ""
+        found = spine_records.get(uid)
+        if case["expected_present"] == "no":
+            if found is not None:
+                failures.append(
+                    f"known-case check FAILED: {uid} must not be a main "
+                    f"record, but the spine has it as {found[0]!r}{note}"
+                )
+            continue
+        if found is None:
+            failures.append(
+                f"known-case check FAILED: {uid} must be a main record "
+                f"but is not in the spine{note}"
+            )
+            continue
+        name, postcode = found
+        wrong = []
+        if case["expected_name"] and _squash(name) != _squash(
+            case["expected_name"]
+        ):
+            wrong.append(
+                f"name is {name!r}, expected {case['expected_name']!r}"
+            )
+        if case["expected_postcode"] and _squash(postcode) != _squash(
+            case["expected_postcode"]
+        ):
+            wrong.append(
+                f"postcode is {postcode!r}, expected "
+                f"{case['expected_postcode']!r}"
+            )
+        if wrong:
+            failures.append(
+                f"known-case check FAILED: {uid} is a main record but its "
+                + "; ".join(wrong)
+                + note
+            )
+    return failures
 
 
 def _valid_uid(uid: str) -> bool:
@@ -384,6 +540,37 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
     filenames and package payload remain an exact whitelist.
     """
 
+    return _validate(data_dir, None)
+
+
+def validate_release_frames(
+    data_dir: Path | str,
+    frames: Mapping[str, object],
+) -> ValidationResult:
+    """Run the same checks on tables already held in memory.
+
+    *frames* maps each canonical file name to a text table (as read by
+    ``spine.release_io``) holding exactly what was just written to that file
+    in *data_dir*. The files must still exist: their sizes and SHA-256 hashes
+    are taken from disk. What this variant cannot see is damage to the CSV
+    text itself (a malformed quote, a row with the wrong number of fields);
+    ``validate_release`` and ``prepare_release`` read the files and do.
+    """
+
+    missing = [name for name in CSV_HEADERS if name not in frames]
+    if missing:
+        raise ReleaseValidationError(
+            [f"no in-memory table supplied for: {name}" for name in missing]
+        )
+    return _validate(data_dir, frames)
+
+
+def _validate(
+    data_dir: Path | str,
+    frames: Mapping[str, object] | None,
+) -> ValidationResult:
+    """Shared checks; rows come from *frames* if given, else from the files."""
+
     data_dir = Path(data_dir)
     problems = _Problems()
     warnings: List[str] = []
@@ -416,14 +603,30 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
     rows_by_file: Dict[str, int] = {name: 0 for name in CSV_HEADERS}
     metrics: Dict[str, int] = {}
 
+    def _release_rows(name: str) -> Iterator[Tuple[int, Dict[str, str]]]:
+        if frames is None:
+            return _csv_rows(paths[name], CSV_HEADERS[name], problems)
+        return _frame_rows(name, frames[name], CSV_HEADERS[name], problems)
+
+    known_cases: List[Dict[str, str]] = []
+    if KNOWN_CASES_PATH is not None:
+        try:
+            known_cases = load_known_cases(KNOWN_CASES_PATH)
+        except (OSError, ValueError) as exc:
+            problems.add(f"known-case list could not be read: {exc}")
+    known_case_uids = {case["uid"] for case in known_cases}
+    known_case_records: Dict[str, Tuple[str, str]] = {}
+
     spine_uids = set()
     active_spine_rows = 0
     removed_spine_rows = 0
     blank_spine_names = 0
     removed_before_registered_rows = 0
-    for logical_row, row in _csv_rows(
-        paths[SPINE_FILENAME], CSV_HEADERS[SPINE_FILENAME], problems
-    ):
+    # uid -> (row number, subtype) of "Other" records carrying a normally
+    # withheld subtype; allowed only if the matches file (read next) links
+    # the record to another register.
+    withheld_subtype_rows: Dict[str, Tuple[int, str]] = {}
+    for logical_row, row in _release_rows(SPINE_FILENAME):
         rows_by_file[SPINE_FILENAME] += 1
         uid = row["uid"]
         uid_valid = _check_uid(
@@ -437,6 +640,11 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
                 )
             else:
                 spine_uids.add(uid)
+                if uid in known_case_uids:
+                    known_case_records[uid] = (
+                        row["organisationname"],
+                        row["postcode"],
+                    )
         register_date = _check_date(
             SPINE_FILENAME,
             logical_row,
@@ -493,6 +701,8 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
                 f"{SPINE_FILENAME}: logical row {logical_row} has blank "
                 f"cso_subtype"
             )
+        elif cso_type == "Other" and cso_subtype in WITHHELD_CSO_SUBTYPES:
+            withheld_subtype_rows[uid] = (logical_row, row["cso_subtype"])
         elif cso_subtype not in CSO_SUBTYPES:
             problems.add(
                 f"{SPINE_FILENAME}: logical row {logical_row} has "
@@ -518,12 +728,15 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
                 f"{cso_type!r}"
             )
 
+    known_case_failures = check_known_cases(known_cases, known_case_records)
+    for failure in known_case_failures:
+        problems.add(failure)
+
     match_endpoints = set()
+    register_linked_uids = set()
     match_keys: Dict[Tuple[str, str, str], int] = {}
     blank_match_references = 0
-    for logical_row, row in _csv_rows(
-        paths[MATCHES_FILENAME], CSV_HEADERS[MATCHES_FILENAME], problems
-    ):
+    for logical_row, row in _release_rows(MATCHES_FILENAME):
         rows_by_file[MATCHES_FILENAME] += 1
         uid = row["uid"]
         org_a = row["orgA_uid"]
@@ -587,6 +800,8 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
             )
 
         if uid:
+            if row["orgA_source"] != row["orgB_source"]:
+                register_linked_uids.add(uid)
             if uid_valid and uid not in spine_uids:
                 problems.add(
                     f"{MATCHES_FILENAME}: logical row {logical_row} has uid "
@@ -633,16 +848,22 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
             else:
                 match_keys[key] = logical_row
 
+    for uid, (logical_row, subtype) in withheld_subtype_rows.items():
+        if uid not in register_linked_uids:
+            problems.add(
+                f"{SPINE_FILENAME}: logical row {logical_row} has "
+                f"cso_subtype {subtype!r}, which is published only for a "
+                f"record the matches file links to another register; "
+                f"expected one of {sorted(CSO_SUBTYPES)!r}"
+            )
+    metrics["withheld_subtype_rows_published"] = len(withheld_subtype_rows)
+
     release_uids = spine_uids | match_endpoints
 
     supplementary_uids = set()
     supplementary_fingerprints: Dict[bytes, int] = {}
     empty_supplementary_rows = 0
-    for logical_row, row in _csv_rows(
-        paths[SUPPLEMENTARY_FILENAME],
-        CSV_HEADERS[SUPPLEMENTARY_FILENAME],
-        problems,
-    ):
+    for logical_row, row in _release_rows(SUPPLEMENTARY_FILENAME):
         rows_by_file[SUPPLEMENTARY_FILENAME] += 1
         fingerprint = _row_fingerprint(
             tuple(row[field] for field in CSV_HEADERS[SUPPLEMENTARY_FILENAME])
@@ -698,9 +919,7 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
     sic_pairs: Dict[Tuple[str, str], int] = {}
     four_digit_sic_rows = 0
     five_digit_sic_rows = 0
-    for logical_row, row in _csv_rows(
-        paths[SIC_FILENAME], CSV_HEADERS[SIC_FILENAME], problems
-    ):
+    for logical_row, row in _release_rows(SIC_FILENAME):
         rows_by_file[SIC_FILENAME] += 1
         uid = row["uid"]
         sic = row["SIC"]
@@ -783,6 +1002,7 @@ def validate_release(data_dir: Path | str) -> ValidationResult:
             "sic_uids": len(sic_uids),
             "four_digit_sic_rows": four_digit_sic_rows,
             "five_digit_sic_rows": five_digit_sic_rows,
+            "known_cases_checked": len(known_cases),
         }
     )
     return ValidationResult(
@@ -813,6 +1033,12 @@ def format_validation_report(result: ValidationResult) -> str:
             f"({result.metrics['four_digit_sic_rows']:,} four-digit rows; "
             f"{result.metrics['five_digit_sic_rows']:,} five-digit rows)",
         )
+    )
+    checked = result.metrics.get("known_cases_checked", 0)
+    lines.append(
+        f"  known-case checks: all {checked:,} passed"
+        if checked
+        else "  known-case checks: none run"
     )
     if result.warnings:
         lines.append("Warnings:")
@@ -872,6 +1098,32 @@ def _write_deterministic_zip(zip_path: Path, payload_dir: Path) -> None:
                     )
 
 
+# Waits between attempts to move the finished package into place: 30s in all.
+_RENAME_RETRY_DELAYS = (0.5, 1.0, 2.0, 4.0, 7.5, 15.0)
+
+
+def _rename_into_place(temporary_dir: Path, output_dir: Path) -> None:
+    """Rename the finished package to output_dir, retrying on PermissionError.
+
+    Inside a synced folder (Dropbox) newly written files are briefly locked,
+    so Windows refuses the rename (WinError 5 / WinError 32) for a few seconds.
+    """
+    for delay in (*_RENAME_RETRY_DELAYS, None):
+        # Guard the no-overwrite promise against a concurrent creator.
+        if output_dir.exists():
+            raise ReleasePackagingError(
+                f"output directory appeared during packaging; refusing to "
+                f"overwrite: {output_dir}"
+            )
+        try:
+            temporary_dir.rename(output_dir)
+            return
+        except PermissionError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
 def prepare_release(
     data_dir: Path | str,
     guidance_html: Path | str,
@@ -885,6 +1137,11 @@ def prepare_release(
 
     *output_dir* must not already exist.  It is populated through a temporary
     sibling and renamed only after every copy (and optional ZIP) succeeds.
+
+    The publish filter's by-products found in *data_dir* (the four
+    ``.prefilter.csv`` files and ``TSCS_spine.excluded.csv``) are copied to
+    ``<output_dir>/internal``.  They are kept for internal use only: they are
+    not payload files and never enter the ZIP.
     """
 
     data_dir = Path(data_dir)
@@ -968,13 +1225,18 @@ def prepare_release(
                 temporary_dir / TRANSPORT_ZIP_FILENAME, temporary_dir
             )
 
-        # Guard the no-overwrite promise against a concurrent creator.
-        if output_dir.exists():
-            raise ReleasePackagingError(
-                f"output directory appeared during packaging; refusing to "
-                f"overwrite: {output_dir}"
-            )
-        temporary_dir.rename(output_dir)
+        # After the ZIP, which in any case names its seven members one by one.
+        internal_present = tuple(
+            name for name in INTERNAL_FILENAMES if (data_dir / name).is_file()
+        )
+        if internal_present:
+            (temporary_dir / INTERNAL_DIRNAME).mkdir()
+            for name in internal_present:
+                shutil.copyfile(
+                    data_dir / name, temporary_dir / INTERNAL_DIRNAME / name
+                )
+
+        _rename_into_place(temporary_dir, output_dir)
         if create_zip:
             transport_zip = output_dir / TRANSPORT_ZIP_FILENAME
     except Exception:
@@ -990,6 +1252,13 @@ def prepare_release(
             transport_zip.resolve() if transport_zip is not None else None
         ),
         validation=validation,
+        internal_files=tuple(
+            (output_dir / INTERNAL_DIRNAME / name).resolve()
+            for name in internal_present
+        ),
+        internal_missing=tuple(
+            name for name in INTERNAL_FILENAMES if name not in internal_present
+        ),
     )
 
 
@@ -1007,4 +1276,15 @@ def format_package_report(result: PackageResult) -> str:
         )
     else:
         lines.append("Transport ZIP: not requested")
+    if result.internal_files:
+        lines.append(
+            f"Internal files (not for publication, not in the ZIP), in "
+            f"{INTERNAL_DIRNAME}/:"
+        )
+        lines.extend(f"  {path.name}" for path in result.internal_files)
+    if result.internal_missing:
+        lines.append(
+            "Internal files not found beside the release files (not copied): "
+            + ", ".join(result.internal_missing)
+        )
     return "\n".join(lines)

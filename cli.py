@@ -1,3 +1,5 @@
+import os
+import sys
 from pathlib import Path
 
 import click
@@ -18,18 +20,59 @@ from handler.preprocess_charity_regulators import process_ccew,process_ccni,proc
 from spine.bootstrap_base_files import write_base_files, AS_OF_ITERATION
 from spine.bootstrap_ch_scrape import write_ch_scrape_bootstrap
 from spine.bootstrap_lost_registers import write_lost_register_files
-from spine.seed_supplementary import seed_supplementary as run_seed_supplementary
-from spine.suppress_echo_matches import suppress_echo_matches as run_suppress_echo_matches
+from spine.seed_supplementary import (
+    release_uid_universe_frames,
+    seed_supplementary as run_seed_supplementary,
+    seed_supplementary_frames,
+    write_seeded_supplementary,
+)
+from spine.suppress_echo_matches import (
+    suppress_echo_frames,
+    suppress_echo_matches as run_suppress_echo_matches,
+    write_suppressed_matches,
+)
 from spine.build_public_spine import process_csvs_to_build_spine
-from spine.verify_build import RepresentationError, verify_representation
-from spine.add_cso_type import add_cso_type_to_spine
+from spine.verify_build import (
+    RepresentationError,
+    text_uid_column,
+    verify_representation,
+    verify_representation_frames,
+)
+from spine.add_cso_type import (
+    add_cso_type_to_spine,
+    classify_spine,
+    write_classified_spine,
+)
 from spine.release import (
+    MATCHES_FILENAME,
+    SIC_FILENAME,
+    SPINE_FILENAME,
+    SUPPLEMENTARY_FILENAME,
     ReleasePackagingError,
     ReleaseValidationError,
     format_package_report,
     format_validation_report,
     prepare_release as run_prepare_release,
     validate_release as run_validate_release,
+    validate_release_frames,
+)
+from spine.release_io import (
+    read_matches,
+    read_sic,
+    read_spine_for_classification,
+    read_supplementary,
+    spine_as_published,
+)
+from spine.publish_filter import (
+    apply_publish_filter,
+    ensure_not_filtered,
+    publish_filter as run_publish_filter,
+    write_filtered_release,
+)
+from spine.source_alignment import (
+    SourceAlignmentInputError,
+    check_source_alignment_frames,
+    format_report as format_alignment_report,
 )
 
 
@@ -241,13 +284,206 @@ def build_sic_codes_list(ch_prepared_file,spine_matches_file,ofile):
 @click.argument('sic_csv')
 @click.option("-o", "outfile", default=None,
               help="Output path. If omitted the spine CSV is rewritten in place (as in the published release).")
-def add_cso_type(spine_csv, sic_csv, outfile):
+@click.option("--matches", "matches_csv", default=None,
+              help="The built matches CSV (which records are linked to each main record). "
+                   "Default: <base>.matches.csv beside a spine named <base>.spine.csv.")
+def add_cso_type(spine_csv, sic_csv, outfile, matches_csv):
     """
     Append the cso_type and cso_subtype classification columns to a built
-    spine CSV, using the SIC codes lookup. This is the final step of the
-    build and must run after build-sic-codes-list.
+    spine CSV, using the SIC codes lookup and the matches file (a main
+    record is classified on the registers of every record linked to it).
+    Must run after build-sic-codes-list.
     """
-    add_cso_type_to_spine(spine_csv, sic_csv, outfile)
+    try:
+        add_cso_type_to_spine(spine_csv, sic_csv, outfile, matches_csv)
+    except (FileNotFoundError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+def _write_console_report(path, text):
+    """Save a report as the build script's `2>&1 | tee FILE` used to: the
+    same text, encoding and line endings the console stream would carry."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    with open(path, "w", encoding=encoding, errors="replace") as handle:
+        handle.write(text + "\n")
+
+
+@cli.command("publish-filter")
+@click.option("-o", "outfile_base", default="public_spine",
+              help="Base name of the build outputs (as given to build-spine).")
+def publish_filter_command(outfile_base):
+    """
+    Remove the records that are built but not published - dormant companies,
+    property management companies and numbered shelf-company batches - from
+    the spine, matches, supplementary and SIC files. Run LAST, after
+    add-cso-type, seed-supplementary and suppress-echo-matches and before
+    validate-release. The unfiltered files are kept as <name>.prefilter.csv
+    and the removed main records are listed in <base>.excluded.csv (a review
+    log that is never packaged).
+    """
+    try:
+        run_publish_filter(outfile_base)
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
+@cli.command("post-build")
+@click.argument("infiles", nargs=-1)
+@click.option("-o", "outfile_base", default="public_spine",
+              help="Base name of the build-spine outputs (as given to build-spine).")
+@click.option("--ch-all", "ch_all_csv", required=True,
+              help="Processed chronological CH.all.csv (for the SIC lookup and source alignment).")
+@click.option("--prior-release-dir", required=True,
+              help="Folder holding the prior release's TSCS_spine.supplementary.csv and TSCS_spine.matches.csv.")
+@click.option("--ccew", "ccew_csv", required=True, help="Current CCEW register snapshot.")
+@click.option("--oscr", "oscr_csv", required=True, help="Current OSCR register snapshot.")
+@click.option("--ccni", "ccni_csv", required=True, help="Current CCNI register snapshot.")
+@click.option("--ccni-encoding", default="latin-1", show_default=True)
+@click.option("--validation-report", default=None,
+              help="Where to save the release-validation report "
+                   "(default: release-validation.txt beside the outputs).")
+@click.option("--alignment-report", default=None,
+              help="Where to save the source-alignment report "
+                   "(default: source-alignment.txt beside the outputs).")
+@click.option("--max-examples", default=10, show_default=True,
+              help="Maximum example UIDs printed per failing source in the alignment report.")
+@click.option("--validate-from-disk", is_flag=True, default=False,
+              help="Run release validation by re-reading the four written files "
+                   "(as validate-release does) instead of using the tables in memory.")
+def post_build(infiles, outfile_base, ch_all_csv, prior_release_dir, ccew_csv,
+               oscr_csv, ccni_csv, ccni_encoding, validation_report,
+               alignment_report, max_examples, validate_from_disk):
+    """
+    Run every step that follows build-spine in one go: check-spine,
+    build-sic-codes-list, add-cso-type, seed-supplementary,
+    suppress-echo-matches, publish-filter, validate-release and the
+    source-alignment check.
+
+    Produces exactly the same files as running those commands one after
+    another, but reads each large file once and passes the tables between
+    the steps in memory instead of re-reading them from disk at every step.
+    INFILES are the same source spine inputs given to build-spine.
+    """
+    if not infiles:
+        raise click.ClickException("at least one source spine input is required")
+
+    spine_csv = outfile_base + ".spine.csv"
+    matches_csv = outfile_base + ".matches.csv"
+    supplementary_csv = outfile_base + ".supplementary.csv"
+    sic_csv = outfile_base + ".SIC_codes.csv"
+    output_dir = Path(os.path.dirname(outfile_base) or ".")
+    prior_supplementary_csv = os.path.join(prior_release_dir, SUPPLEMENTARY_FILENAME)
+    prior_matches_csv = os.path.join(prior_release_dir, MATCHES_FILENAME)
+    if validation_report is None:
+        validation_report = str(output_dir / "release-validation.txt")
+    if alignment_report is None:
+        alignment_report = str(output_dir / "source-alignment.txt")
+
+    try:
+        ensure_not_filtered(outfile_base)   # before any file is rewritten
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo("post-build: loading the built spine and matches")
+    spine = read_spine_for_classification(spine_csv)
+    matches = read_matches(matches_csv)
+
+    click.echo("post-build 1/8: verify every input UID is represented")
+    try:
+        verify_representation_frames(
+            infiles,
+            [spine["uid"],
+             text_uid_column(matches["orgA_uid"]),
+             text_uid_column(matches["orgB_uid"])])
+    except RepresentationError as exc:
+        raise click.ClickException(str(exc)) from exc
+
+    click.echo("post-build 2/8: build the SIC-code lookup")
+    sic_codes_lookup(ch_all_csv, matches_csv, sic_csv)
+    sic = read_sic(sic_csv)
+
+    click.echo("post-build 3/8: add civil-society classifications")
+    spine = classify_spine(spine, sic, matches)
+    write_classified_spine(spine, spine_csv)
+    # From here on the steps need the spine as its written file reads.
+    spine = spine_as_published(spine, spine_csv)
+
+    click.echo("post-build 4/8: carry forward historical supplementary values")
+    release_uids = release_uid_universe_frames(spine.iloc[:, 0], matches)
+    supplementary, counts = seed_supplementary_frames(
+        read_supplementary(supplementary_csv),
+        read_supplementary(prior_supplementary_csv),
+        release_uids)
+    del release_uids
+    write_seeded_supplementary(supplementary_csv, supplementary, counts)
+
+    click.echo("post-build 5/8: suppress bootstrap-echo match rows")
+    matches, suppressed, counts = suppress_echo_frames(
+        matches, read_matches(prior_matches_csv),
+        matches_csv, prior_matches_csv)
+    write_suppressed_matches(matches_csv, matches, suppressed, counts)
+    del suppressed
+
+    # The filter comes after every step that compares the build with the
+    # prior release, so the *.prefilter.csv files it keeps are the complete
+    # internal build, and before validation, so what is validated is exactly
+    # what is published.
+    click.echo("post-build 6/8: remove records that are not published")
+    try:
+        filtered = apply_publish_filter(spine, matches, supplementary, sic)
+        write_filtered_release(outfile_base, filtered)
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    spine, matches = filtered.spine, filtered.matches
+    supplementary, sic = filtered.supplementary, filtered.sic
+    withheld_uids = filtered.withdrawn_uids
+    del filtered
+
+    click.echo("post-build 7/8: release validation")
+    in_memory = (not validate_from_disk
+                 and os.path.basename(spine_csv) == SPINE_FILENAME)
+    try:
+        if in_memory:
+            result = validate_release_frames(output_dir, {
+                SPINE_FILENAME: spine,
+                MATCHES_FILENAME: matches,
+                SUPPLEMENTARY_FILENAME: supplementary,
+                SIC_FILENAME: sic,
+            })
+        else:
+            result = run_validate_release(output_dir)
+    except ReleaseValidationError as exc:
+        _write_console_report(validation_report, "Error: %s" % exc)
+        raise click.ClickException(str(exc)) from exc
+    del supplementary, sic
+    report_text = format_validation_report(result)
+    _write_console_report(validation_report, report_text)
+    click.echo(report_text)
+
+    click.echo("post-build 8/8: population source-alignment validation")
+    try:
+        alignment = check_source_alignment_frames(
+            spine_frame=spine,
+            matches_frame=matches,
+            spine=Path(spine_csv),
+            matches=Path(matches_csv),
+            ccew=Path(ccew_csv),
+            oscr=Path(oscr_csv),
+            ccni=Path(ccni_csv),
+            companies_house=Path(ch_all_csv),
+            ccni_encoding=ccni_encoding,
+            withheld_uids=withheld_uids,
+        )
+    except SourceAlignmentInputError as exc:
+        message = "Source-alignment input error: %s" % exc
+        _write_console_report(alignment_report, message)
+        click.echo(message, err=True)
+        raise click.exceptions.Exit(2)
+    report_text = format_alignment_report(alignment, max_examples=max_examples)
+    _write_console_report(alignment_report, report_text)
+    click.echo(report_text)
+    if not alignment.passed:
+        raise click.exceptions.Exit(1)
 
 
 @cli.command("validate-release")
@@ -366,18 +602,3 @@ def prepare_release_command(
 
 if __name__ == "__main__":
     cli()
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

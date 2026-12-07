@@ -1,6 +1,7 @@
 import csv
 import string
 from datetime import datetime
+from functools import lru_cache
 import re
 import pandas as pd
 import os
@@ -17,13 +18,37 @@ def parse_iteration_date(value):
     """
     if isinstance(value, datetime):
         return value
-    value = str(value or '').strip()
+    return _parse_iteration_text(str(value or '').strip())
+
+
+@lru_cache(maxsize=4096)
+def _parse_iteration_text(value):
+    '''Parse one snapshot tag (already converted to stripped text).
+
+    A source file carries only a handful of distinct tags but they are looked
+    up millions of times, so each distinct tag is parsed once and the answer
+    remembered. The result is a datetime (which cannot be altered in place)
+    or None, so handing the same object back each time is safe.'''
     for date_format in ('%d/%m/%Y', '%m/%Y', '%Y'):
         try:
             return datetime.strptime(value, date_format)
         except ValueError:
             continue
     return None
+
+
+@lru_cache(maxsize=200000)
+def cached_strptime(text, date_format):
+    '''datetime.strptime, remembering the answer for each distinct text.
+
+    The same few thousand date strings are parsed millions of times in a run.
+    A failed parse raises exactly as datetime.strptime does and is not
+    remembered, so callers' error handling is unchanged.'''
+    return datetime.strptime(text, date_format)
+
+
+POSTCODE_REGEX = re.compile(r"^(GIR 0AA|[A-Z]{1,2}[0-9][0-9A-Z]? ?[0-9][A-Z]{2})$", re.IGNORECASE)
+PARTIAL_POSTCODE_REGEX = re.compile(r"^([A-Z]{1,2}[0-9][0-9A-Z]? ?[0-9]?[A-Z]?)$", re.IGNORECASE)
 
 
 def stable_data_key(data_tuple):
@@ -46,7 +71,7 @@ def fix_dates_set(datesset, order):
             parseable.append((d, d))
             continue
         try:
-            parseable.append((datetime.strptime(d, '%d/%m/%Y'), d))
+            parseable.append((cached_strptime(d, '%d/%m/%Y'), d))
         except (TypeError, ValueError):
             unparseable.append(d)
     if parseable:
@@ -111,8 +136,8 @@ class DataHandler:
             postcode = re.sub(r'\s+', ' ', postcode)
             postcode = postcode.upper()
             
-            postcode_regex = re.compile(r"^(GIR 0AA|[A-Z]{1,2}[0-9][0-9A-Z]? ?[0-9][A-Z]{2})$", re.IGNORECASE)
-            partial_pc_regex = re.compile(r"^([A-Z]{1,2}[0-9][0-9A-Z]? ?[0-9]?[A-Z]?)$", re.IGNORECASE)
+            postcode_regex = POSTCODE_REGEX
+            partial_pc_regex = PARTIAL_POSTCODE_REGEX
             if not postcode_regex.match(postcode):
                 if partial_pc_regex.match(postcode):
                     postcode = postcode
@@ -282,7 +307,7 @@ class DataHandler:
 
         def removal_date_sort_key(value):
             try:
-                return (0, datetime.strptime(value, '%d/%m/%Y'))
+                return (0, cached_strptime(value, '%d/%m/%Y'))
             except (TypeError, ValueError):
                 return (1, str(value))
 
@@ -366,26 +391,42 @@ def iter_csv_rows(filename,DataHandler):
         reader = csv.DictReader(csvfile)
         DataHandler.names = DataHandler.find_names([sort_encoding_issue(i) for i in reader.fieldnames])
         print(f'names = {DataHandler.names}')
+        # The column names are the same on every row, so clean each one once
+        # per file. Any key that is not a column name (csv's catch-all key for
+        # surplus cells) is still cleaned row by row, as before.
+        clean_keys = {k: sort_encoding_issue(k) for k in reader.fieldnames}
         for row in reader:
-            row = {sort_encoding_issue(k):sort_encoding_issue(v) for k,v in row.items()}
+            row = {(clean_keys[k] if k in clean_keys else sort_encoding_issue(k)):sort_encoding_issue(v)
+                   for k,v in row.items()}
             yield row
 
 
 def normalizer(name):
     ''' normalise entity names'''
+    if type(name) is str:
+        return _normalise_name_text(name)
     if isinstance(name, str):
-        name = name.upper()
-        name = name.replace(r"\(.*\)", " ")  # remove brackets
-        name = name.replace(r"&", "AND")  
-        name = name.replace(r"\+", "AND")  
-        name = re.sub(r"(?<=\w)'(?=\w)", '', name)
-        name = re.sub(r"(?<=\w)\.(?=\w)", '', name)
-        for punct in string.punctuation:
-            name = name.replace(punct, ' ')
-
-        name = ' '.join(name.split()).strip()
-        return name
+        # a specialised text type: use the plain (unremembered) calculation
+        return _normalise_name_text.__wrapped__(name)
     return None
+
+
+@lru_cache(maxsize=1000000)
+def _normalise_name_text(name):
+    '''The normalisation itself. The result depends only on the text given,
+    and the same names recur across monthly snapshots, so each distinct name
+    is worked out once and remembered.'''
+    name = name.upper()
+    name = name.replace(r"\(.*\)", " ")  # remove brackets
+    name = name.replace(r"&", "AND")  
+    name = name.replace(r"\+", "AND")  
+    name = re.sub(r"(?<=\w)'(?=\w)", '', name)
+    name = re.sub(r"(?<=\w)\.(?=\w)", '', name)
+    for punct in string.punctuation:
+        name = name.replace(punct, ' ')
+
+    name = ' '.join(name.split()).strip()
+    return name
 
 
 def do_csv_processing(input_csv_filename, 

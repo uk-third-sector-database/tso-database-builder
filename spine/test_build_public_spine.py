@@ -2986,3 +2986,1385 @@ def test_holds_record_from_ignores_association_only_partners():
 
     charity.matched_orgs[:] = [(company, 'companyid - companyid')]
     assert not holds_record_from(charity, ('mutuals', 'ch'), id_in_source='09990001')
+
+
+# ---------------------------------------------------------------------------
+# 'society number - companies house': a Companies House society record joined to its
+# Mutuals Public Register society by number.
+# ---------------------------------------------------------------------------
+
+def _fca_society(number, name='Riverside Allotment Society Limited', **overrides):
+    return sub_spine_entry_creator({
+        "uid" : f"GB-MPR-{number}",
+        "organisationname" : name,
+        "normalisedname" : name.upper(),
+        "source" : "mutuals",
+        "source_register" : "Mutuals Public Register",
+        "id_in_source" : number,
+        **overrides,})
+
+
+def _ch_society(number, name='Riverside Allotments Ltd', **overrides):
+    # deliberately not the society's name: the rule links on the number alone
+    return sub_spine_entry_creator({
+        "uid" : f"GB-COH-{number}",
+        "organisationname" : name,
+        "normalisedname" : name.upper(),
+        "source" : "CH",
+        "source_register" : "Companies House",
+        "id_in_source" : number,
+        **overrides,})
+
+
+@pytest.mark.parametrize("ch_number,fca_number", [
+    ("IP27793R", "27793R"),
+    ("IP032442", "32442R"),
+    ("RS009808", "9808"),
+])
+def test_ch_society_number_joins_its_fca_society(ch_number, fca_number):
+    # FCA (mutuals) loads before Companies House, so the Companies House record is
+    # absorbed into the FCA organisation, which stays the spine row.
+    files = [
+        write_input_data_to_tmp_file([_fca_society(fca_number)],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society(ch_number)],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+
+    assert sorted(main_orgs._store) == [f'GB-MPR-{fca_number}']
+    assert [(m.uid, mt) for m, mt in main_orgs._store[f'GB-MPR-{fca_number}'].matched_orgs] == [
+        (f'GB-COH-{ch_number}', 'society number - companies house')]
+    assert main_orgs.merged_uid_aliases == {}
+
+    main_csv, _ = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == [f'GB-MPR-{fca_number}']
+
+
+@pytest.mark.parametrize("ch_number,fca_number", [
+    ("RS009808", "9808R"),  # RS numbers carry no R on the FCA side
+    ("IP27793R", "27793"),  # IP numbers always do
+    ("IP000000", "0R"),     # the FCA's test society is never linked
+])
+def test_ch_society_number_needs_the_exact_fca_form(ch_number, fca_number):
+    files = [
+        write_input_data_to_tmp_file([_fca_society(fca_number)],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society(ch_number)],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+
+    assert sorted(main_orgs._store) == sorted([f'GB-MPR-{fca_number}', f'GB-COH-{ch_number}'])
+    assert all(org.matched_orgs == [] for org in main_orgs._store.values())
+
+
+@pytest.mark.parametrize("ch_number", ["SP001234", "NP001234", "SP001234R", "NP001234R"])
+def test_other_society_prefixes_are_not_linked_by_number(ch_number):
+    # Scottish (SP) and Northern Irish (NP) society numbers are left alone, even when an
+    # FCA society carries the same digits with or without the R.
+    assert fca_number_from_ch_number(ch_number) is None
+    files = [
+        write_input_data_to_tmp_file([_fca_society("1234R"),
+                                      _fca_society("1234", name="Other Society Limited")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society(ch_number)],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+
+    assert f'GB-COH-{ch_number}' in main_orgs._store
+    assert all(org.matched_orgs == [] for org in main_orgs._store.values())
+
+
+def test_ch_society_number_defers_to_an_ftc_link_to_a_mutual(tmp_path):
+    # RS009788 is FCA 9788R (an older society), which the same-as table records. The
+    # number form would point at 9788, an unrelated society, so the rule must stay silent.
+    files = [
+        write_input_data_to_tmp_file([_fca_society("9788R"),
+                                      _fca_society("9788", name="Newfield Energy Society Limited")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society("RS009788")],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    sameas = write_csv(str(tmp_path / 'sameas.csv'),
+                       [{"org_id_a" : "GB-COH-RS009788",
+                         "org_id_b" : "GB-MPR-9788R",
+                         "source" : "manual"}],
+                       ["org_id_a", "org_id_b", "source"])
+    oscr_links = write_csv(str(tmp_path / 'oscr-links.csv'), [],
+                           ["org_id_a", "org_id_b", "source"])
+
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=oscr_links)
+
+    assert sorted(main_orgs._store) == ['GB-MPR-9788', 'GB-MPR-9788R']
+    assert [(m.uid, mt) for m, mt in main_orgs._store['GB-MPR-9788R'].matched_orgs] == [
+        ('GB-COH-RS009788', 'ftc')]
+    assert main_orgs._store['GB-MPR-9788'].matched_orgs == []
+    _, match_csv = write_spine_and_read(main_orgs)
+    assert not [r for r in _rows(match_csv)
+                if r['match_type'] == 'society number - companies house'
+                or 'GB-MPR-9788' in (r['orgA_uid'], r['orgB_uid'])]
+
+
+def test_link_to_an_absorbed_ch_society_lands_on_its_fca_organisation(tmp_path):
+    # Once the Companies House record is absorbed into its FCA society it is no longer a
+    # spine row, so a later same-as row naming its uid must be followed to the
+    # organisation that holds it instead of matching nothing.
+    she_row = sub_spine_entry_creator({
+        "uid" : "GB-SHPE-4410",
+        "organisationname" : "Riverside Homes",
+        "normalisedname" : "RIVERSIDE HOMES",
+        "source" : "socialhousingengland",
+        "source_register" : "Social Housing England",
+        "id_in_source" : "4410",})
+    files = [
+        write_input_data_to_tmp_file([_fca_society("27793R")],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society("IP27793R")],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([she_row],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    sameas = write_csv(str(tmp_path / 'sameas.csv'),
+                       [{"org_id_a" : "GB-SHPE-4410",
+                         "org_id_b" : "GB-COH-IP27793R",
+                         "source" : "manual"}],
+                       ["org_id_a", "org_id_b", "source"])
+    oscr_links = write_csv(str(tmp_path / 'oscr-links.csv'), [],
+                           ["org_id_a", "org_id_b", "source"])
+
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=oscr_links)
+
+    assert sorted(main_orgs._store) == ['GB-MPR-27793R']
+    assert main_orgs.merged_uid_aliases == {}
+    assert sorted((m.uid, mt) for m, mt in main_orgs._store['GB-MPR-27793R'].matched_orgs) == [
+        ('GB-COH-IP27793R', 'society number - companies house'),
+        ('GB-SHPE-4410', 'ftc'),
+    ]
+    assert main_orgs.absorbed_uid_holders == {'GB-COH-IP27793R': 'GB-MPR-27793R'}
+
+
+def test_link_to_a_record_absorbed_by_an_ordinary_rule_is_not_redirected(tmp_path):
+    # The redirect is limited to society-number absorptions. A same-as row naming a
+    # company that a charity absorbed by 'companyid - id_in_source' still matches nothing.
+    ccew_row = sub_spine_entry_creator({
+        "uid" : "GB-CHC-1170001",
+        "organisationname" : "Hillside Trust",
+        "normalisedname" : "HILLSIDE TRUST",
+        "companyid" : "07700001",
+        "source" : "ccew",
+        "source_register" : "Charity Commission for England and Wales",
+        "id_in_source" : "1170001",})
+    ch_row = sub_spine_entry_creator({
+        "uid" : "GB-COH-07700001",
+        "organisationname" : "Hillside Trust",
+        "normalisedname" : "HILLSIDE TRUST",
+        "source" : "CH",
+        "source_register" : "Companies House",
+        "id_in_source" : "07700001",})
+    she_row = sub_spine_entry_creator({
+        "uid" : "GB-SHPE-4420",
+        "organisationname" : "Valley Homes",
+        "normalisedname" : "VALLEY HOMES",
+        "source" : "socialhousingengland",
+        "source_register" : "Social Housing England",
+        "id_in_source" : "4420",})
+    files = [
+        write_input_data_to_tmp_file([ccew_row],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([ch_row],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([she_row],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    sameas = write_csv(str(tmp_path / 'sameas.csv'),
+                       [{"org_id_a" : "GB-SHPE-4420",
+                         "org_id_b" : "GB-COH-07700001",
+                         "source" : "manual"}],
+                       ["org_id_a", "org_id_b", "source"])
+    oscr_links = write_csv(str(tmp_path / 'oscr-links.csv'), [],
+                           ["org_id_a", "org_id_b", "source"])
+
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=oscr_links)
+
+    assert main_orgs.absorbed_uid_holders == {}
+    assert sorted(main_orgs._store) == ['GB-CHC-1170001', 'GB-SHPE-4420']
+    assert [(m.uid, mt) for m, mt in main_orgs._store['GB-CHC-1170001'].matched_orgs] == [
+        ('GB-COH-07700001', 'companyid - id_in_source')]
+
+
+def _main_registerdate(main_orgs, uid):
+    main_csv, _ = write_spine_and_read(main_orgs)
+    return {r['uid']: r['registerdate'] for r in _rows(main_csv)}[uid]
+
+
+def test_placeholder_ch_society_date_never_beats_a_real_date():
+    files = [
+        write_input_data_to_tmp_file([_fca_society("27793R", registerdate="24/07/1963")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society("IP27793R", registerdate="01/01/1900")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+    assert _main_registerdate(main_orgs, 'GB-MPR-27793R') == '24/07/1963'
+
+
+def test_placeholder_ch_society_date_kept_when_no_other_date():
+    files = [
+        write_input_data_to_tmp_file([_fca_society("27793R")],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society("IP27793R", registerdate="01/01/1981")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+    assert _main_registerdate(main_orgs, 'GB-MPR-27793R') == '01/01/1981'
+
+
+def test_ordinary_company_dated_1981_is_not_a_placeholder():
+    ccew_row = sub_spine_entry_creator({
+        "uid" : "GB-CHC-1170002",
+        "organisationname" : "Brookside Trust",
+        "normalisedname" : "BROOKSIDE TRUST",
+        "companyid" : "01500002",
+        "registerdate" : "05/05/1990",
+        "source" : "ccew",
+        "source_register" : "Charity Commission for England and Wales",
+        "id_in_source" : "1170002",})
+    ch_row = sub_spine_entry_creator({
+        "uid" : "GB-COH-01500002",
+        "organisationname" : "Brookside Trust",
+        "normalisedname" : "BROOKSIDE TRUST",
+        "registerdate" : "01/01/1981",
+        "source" : "CH",
+        "source_register" : "Companies House",
+        "id_in_source" : "01500002",})
+    files = [
+        write_input_data_to_tmp_file([ccew_row],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([ch_row],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+    assert _main_registerdate(main_orgs, 'GB-CHC-1170002') == '01/01/1981'
+
+
+def test_ch_society_registered_after_the_fca_society_was_removed_is_not_linked():
+    # IP02805R (registered 1994) reuses the number of FCA 2805R (removed 1985)
+    files = [
+        write_input_data_to_tmp_file([_fca_society("2805R", removeddate="01/06/1985")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society("IP02805R", registerdate="01/03/1994")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+    assert sorted(main_orgs._store) == ['GB-COH-IP02805R', 'GB-MPR-2805R']
+    assert all(org.matched_orgs == [] for org in main_orgs._store.values())
+
+
+def test_placeholder_dated_ch_society_still_links_to_a_removed_fca_society():
+    # 01/01/1981 is a dummy date, so it is no evidence against an FCA society removed
+    # in 1975
+    files = [
+        write_input_data_to_tmp_file([_fca_society("2805R", removeddate="01/06/1975")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society("IP02805R", registerdate="01/01/1981")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+    assert sorted(main_orgs._store) == ['GB-MPR-2805R']
+    assert [(m.uid, mt) for m, mt in main_orgs._store['GB-MPR-2805R'].matched_orgs] == [
+        ('GB-COH-IP02805R', 'society number - companies house')]
+
+
+def test_name_housing_ignores_a_name_borrowed_from_an_absorbed_company():
+    # Torus62 shape: FCA 7826 'GGHTHP' holds Companies House RS007826 'TORUS62 LIMITED'.
+    # The housing record 'Torus62' must match only the charity and FCA 7973, which carry
+    # the name on their own register records, so the two are bridge-merged.
+    ccew_row = sub_spine_entry_creator({
+        "uid" : "GB-CHC-1158510",
+        "organisationname" : "Torus62",
+        "normalisedname" : "TORUS62",
+        "source" : "ccew",
+        "source_register" : "Charity Commission for England and Wales",
+        "id_in_source" : "1158510",})
+    she_row = sub_spine_entry_creator({
+        "uid" : "GB-SHPE-4430",
+        "organisationname" : "Torus62",
+        "normalisedname" : "TORUS62",
+        "source" : "socialhousingengland",
+        "source_register" : "Social Housing England",
+        "id_in_source" : "4430",})
+    files = [
+        write_input_data_to_tmp_file([ccew_row],[],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_fca_society("7973", name="Torus62"),
+                                      _fca_society("7826", name="GGHTHP Limited")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society("RS007826", name="Torus62 Limited",
+                                                  normalisedname="TORUS62")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([she_row],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    main_orgs = build_spine_for_test(files)
+
+    assert [(m.uid, mt) for m, mt in main_orgs._store['GB-MPR-7826'].matched_orgs] == [
+        ('GB-COH-RS007826', 'society number - companies house')]
+    assert main_orgs.merged_uid_aliases == {'GB-MPR-7973': 'GB-CHC-1158510'}
+    assert sorted(main_orgs._store) == ['GB-CHC-1158510', 'GB-MPR-7826']
+    assert ('GB-SHPE-4430', 'name - housing') in [
+        (m.uid, mt) for m, mt in main_orgs._store['GB-CHC-1158510'].matched_orgs]
+
+
+def test_name_housing_counts_a_name_from_a_company_joined_by_ftc(tmp_path):
+    # Only society-number joins are excluded. A Companies House record that the same-as
+    # table placed in the society carries good evidence of a rename (Clyde Valley,
+    # Dunedin Canmore, Coin Street), so its name still lets the housing record match.
+    she_row = sub_spine_entry_creator({
+        "uid" : "GB-SHPE-4440",
+        "organisationname" : "Coin Street Homes",
+        "normalisedname" : "COIN STREET HOMES",
+        "source" : "socialhousingengland",
+        "source_register" : "Social Housing England",
+        "id_in_source" : "4440",})
+    files = [
+        write_input_data_to_tmp_file([_fca_society("25567R", name="Old Street Housing Society")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([_ch_society("SP001823RS", name="Coin Street Homes")],
+                                     [],SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([she_row],[],SUB_SPINE_CSV_FIELDS),
+    ]
+    sameas = write_csv(str(tmp_path / 'sameas.csv'),
+                       [{"org_id_a" : "GB-COH-SP001823RS",
+                         "org_id_b" : "GB-MPR-25567R",
+                         "source" : "manual"}],
+                       ["org_id_a", "org_id_b", "source"])
+    oscr_links = write_csv(str(tmp_path / 'oscr-links.csv'), [],
+                           ["org_id_a", "org_id_b", "source"])
+
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=oscr_links)
+
+    assert sorted(main_orgs._store) == ['GB-MPR-25567R']
+    assert sorted((m.uid, mt) for m, mt in main_orgs._store['GB-MPR-25567R'].matched_orgs) == [
+        ('GB-COH-SP001823RS', 'ftc'),
+        ('GB-SHPE-4440', 'name - housing'),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Speed-up of the build (Dec 2026): these changes must not alter any output.
+# The tests below pin the pieces whose behaviour the speed-up relies on.
+# ---------------------------------------------------------------------------
+
+_EXTRA_FIELDS_COMPARED = ['uid', 'organisationname', 'normalisedname', 'fulladdress',
+                          'city', 'postcode', 'registerdate', 'removeddate',
+                          'source_register']
+
+
+def _original_extra_info_eq(a, b):
+    # the comparison ExtraInfo.__eq__ made before the speed-up
+    return a.model_dump(exclude="source") == b.model_dump(exclude="source")
+
+
+def test_extra_info_eq_and_hash_agree():
+    base = dict(uid='GB-CHC-1', organisationname='A', normalisedname='A',
+                fulladdress='1 High St', city='Town', postcode='AB1 2CD',
+                registerdate='01/02/2003', removeddate='04/05/2006',
+                source='ccew', source_register='CCEW')
+    rows = [ExtraInfo(**base), ExtraInfo(**base), ExtraInfo(**{**base, 'source': 'oscr'}),
+            ExtraInfo(uid='GB-CHC-1'), ExtraInfo(uid='GB-CHC-1', source='x')]
+    # one row differing from `base` in each compared field in turn
+    rows += [ExtraInfo(**{**base, field: 'different'}) for field in _EXTRA_FIELDS_COMPARED]
+
+    for a in rows:
+        for b in rows:
+            assert (a == b) == _original_extra_info_eq(a, b)
+            assert (a != b) == (not _original_extra_info_eq(a, b))
+            if a == b:
+                assert hash(a) == hash(b)
+            assert (a == b) == (a.eq_key() == b.eq_key())
+
+    # `source` is ignored, every other field counts
+    assert rows[0] == rows[2] and hash(rows[0]) == hash(rows[2])
+    assert all(rows[0] != other for other in rows[5:])
+    # rows can now be kept in a set, and membership agrees with a list scan
+    as_set = set(rows)
+    assert len(as_set) == 2 + len(_EXTRA_FIELDS_COMPARED)
+    probe = ExtraInfo(**{**base, 'source': 'anything'})
+    assert (probe in as_set) and (probe in rows)
+    # the key covers every field except `source`: a new field must be added to it
+    assert set(_EXTRA_FIELDS_COMPARED) == set(ExtraInfo.model_fields) - {'source'}
+    # an edited row compares by its new values (the key is not cached)
+    edited = ExtraInfo(**base)
+    edited.city = 'Elsewhere'
+    assert edited != rows[0] and edited.eq_key() != rows[0].eq_key()
+    # comparison with another kind of record still uses the original comparison
+    org = SubSpineOrg(**sub_spine_entry_creator({"uid": "GB-CHC-1"}))
+    assert (rows[3] == org) == (rows[3].model_dump(exclude="source") == org.model_dump(exclude="source"))
+
+
+def _original_lenient_parse_date(date_str):
+    # the function that was nested in CoreOrganisation.sort_extras()
+    try:
+        return datetime.strptime(date_str, '%d/%m/%Y') if date_str else None
+    except ValueError:
+        return None
+
+
+def _original_strict_parse_date(date_str):
+    # the function nested in MainOrgList.merge() / check_removal_dates(): kept
+    # separate, because an unreadable date stops the build there
+    if date_str:
+        return datetime.strptime(date_str, '%d/%m/%Y')
+    return None
+
+
+@pytest.mark.parametrize("value", [
+    '', None, '01/01/1981', '31/12/1999', '29/02/2000', '1/2/2003', '01/02/03',
+    '29/02/2001', '31/04/2010', '2020-01-31', '01-02-2003', '01/02/2003 ', ' 01/02/2003',
+    '00/00/0000', 'not a date', '32/01/2000', '01/13/2000', '0', 'nan', '01/01/0001',
+    '31/12/9999', '01/01/10000',
+])
+def test_parse_spine_date_matches_the_function_it_replaced(value):
+    assert parse_spine_date(value) == _original_lenient_parse_date(value)
+    # the strict reader agrees wherever it does not raise
+    try:
+        strict = _original_strict_parse_date(value)
+    except ValueError:
+        assert parse_spine_date(value) is None
+    else:
+        assert parse_spine_date(value) == strict
+    # ... and the strict reader now used in merge() behaves as the one it replaced
+    try:
+        expected = _original_strict_parse_date(value)
+    except ValueError:
+        with pytest.raises(ValueError):
+            parse_spine_date_strict(value)
+    else:
+        assert parse_spine_date_strict(value) == expected
+    # asking twice gives the same answer (readable dates are remembered)
+    assert parse_spine_date(value) == _original_lenient_parse_date(value)
+
+
+@pytest.mark.parametrize("reader", [parse_spine_date, parse_spine_date_strict])
+def test_date_readers_reject_non_text_as_before(reader):
+    for original in (_original_lenient_parse_date, _original_strict_parse_date):
+        with pytest.raises(TypeError):
+            original(20200131)
+    with pytest.raises(TypeError):
+        reader(20200131)
+    assert reader(0) is None and reader('') is None and reader(None) is None
+
+
+def _original_extra_info_sort_key(value):
+    if isinstance(value, dict):
+        get_value = value.get
+    else:
+        get_value = lambda field, default='': getattr(value, field, default)
+    return tuple(
+        '' if get_value(field, '') is None else str(get_value(field, ''))
+        for field in EXTRA_INFO_SORT_FIELDS
+    )
+
+
+def _original_isempty(extra):
+    fields = list(type(extra).model_fields.keys())
+    fields.remove('uid')
+    fields.remove('source')
+    fields.remove('source_register')
+    return all(getattr(extra, field) == '' for field in fields)
+
+
+def test_extra_info_sort_key_and_isempty_are_unchanged():
+    class Partial:          # an object lacking most of the sort fields
+        uid = 'GB-CHC-3'
+        city = None
+
+    full = dict(uid='GB-CHC-1', organisationname='A', normalisedname='A',
+                fulladdress='1 High St', city='Town', postcode='AB1 2CD',
+                registerdate='01/02/2003', removeddate='04/05/2006',
+                source='ccew', source_register='CCEW')
+    rows = [ExtraInfo(**full), ExtraInfo(uid='GB-CHC-2'), ExtraInfo(uid='', source='x'),
+            ExtraInfo(uid='GB-CHC-2', source_register='CCEW'),
+            ExtraInfo(uid='GB-CHC-2', removeddate='01/01/2001')]
+    rows += [ExtraInfo(uid='GB-CHC-2', **{field: 'x'})
+             for field in ExtraInfo.model_fields if field != 'uid']
+    odd = ExtraInfo(uid='GB-CHC-2')
+    odd.city = None          # not produced by the build, but the key must still agree
+    odd.postcode = 12
+    values = rows + [odd, full, {'uid': 'GB-CHC-9'}, {'uid': None, 'city': 5}, {}, Partial(),
+                     SubSpineOrg(**sub_spine_entry_creator({"uid": "GB-CHC-1"}))]
+    for value in values:
+        assert extra_info_sort_key(value) == _original_extra_info_sort_key(value)
+        assert type(extra_info_sort_key(value)) is tuple
+    for row in rows + [odd]:
+        assert row.isempty() == _original_isempty(row)
+    assert sorted(rows, key=extra_info_sort_key) == sorted(rows, key=_original_extra_info_sort_key)
+
+
+def test_index_list_holds_agrees_with_in():
+    def core(uid, name='SAME NAME', **overrides):
+        return SubSpineOrg(**sub_spine_entry_creator(
+            {"uid": uid, "normalisedname": name, **overrides})).to_core_org()
+
+    a, a_twin, b = core('GB-CHC-1'), core('GB-CHC-1'), core('GB-CHC-2')
+    a_changed = core('GB-CHC-1', city='Elsewhere')
+    a_absorbed = core('GB-CHC-1')
+    a_absorbed.matched_orgs.append(
+        (SubSpineOrg(**sub_spine_entry_creator({"uid": "GB-SC-9"})), 'ftc'))
+    everything = [a, a_twin, b, a_changed, a_absorbed]
+    for probe in everything:
+        for entries in ([], [a], [b], [b, a], [a_twin], [a_changed, b],
+                        [a_absorbed], [b, a_changed, a_absorbed], everything):
+            assert index_list_holds(entries, probe) == (probe in entries)
+
+
+def test_primary_list_from_same_as_file_is_unchanged(tmp_path, monkeypatch):
+    # With rule R1 (merger chains) switched off, the primary list is built exactly as
+    # the original loop built it. (With R1 on it is the chains' final recipients: see
+    # test_primary_list_is_the_final_recipients_of_merger_chains.)
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R1')
+    # merger chains, repeats, a non-merger row, a non-charity merger row and a blank source
+    rows = [("GB-CHC-1", "GB-CHC-2", "Register of Mergers"),
+            ("GB-CHC-2", "GB-CHC-3", "Register of Mergers"),
+            ("GB-CHC-4", "GB-CHC-3", "register of MERGERS"),
+            ("GB-CHC-3", "GB-CHC-5", "Register of Mergers"),
+            ("GB-CHC-6", "GB-CHC-7", "manual"),
+            ("GB-SC-SC000001", "GB-CHC-8", "Register of Mergers"),
+            ("GB-CHC-9", "GB-CHC-3", "Register of Mergers"),
+            ("GB-CHC-3", "GB-CHC-9", "Register of Mergers"),
+            ("GB-CHC-10", "GB-CHC-11", ""),
+            ("GB-CHC-5", "GB-CHC-5", "Register of Mergers"),
+            ("GB-CHC-12", "GB-CHC-2", "Register of Mergers")]
+    sameas = write_csv(str(tmp_path / 'sameas.csv'),
+                       [{"org_id_a": a, "org_id_b": b, "source": s} for a, b, s in rows],
+                       ["org_id_a", "org_id_b", "source"])
+
+    # the list as the original loop built it
+    expected = []
+    for x, y, source in rows:
+        if (x.split('-')[1] == 'CHC' and y.split('-')[1] == 'CHC'
+                and source and 'merger' in source.lower()):
+            if x in expected:
+                expected.remove(x)
+            expected.append(y)
+
+    _, primary = read_dkane_sameas(sameas)
+    assert primary == expected
+    assert isinstance(primary, list)
+
+
+def test_supplementary_file_matches_the_write_reread_rewrite_route(tmp_path):
+    # values that pandas alters on the way through: 'NA' (read as missing), a number
+    # with leading zeros, a comma, a quote, a line break, and an exact duplicate row
+    def charity(n, **overrides):
+        return sub_spine_entry_creator({
+            "uid": f"GB-CHC-{n}", "organisationname": f"Charity {n}",
+            "normalisedname": f"CHARITY {n}", "source": "ccew",
+            "source_register": "CCEW", "id_in_source": str(n), **overrides})
+
+    def extra(n, **overrides):
+        return extra_csv_entry_creator({"uid": f"GB-CHC-{n}", "source": "ccew",
+                                        "source_register": "CCEW", **overrides})
+
+    supplementary = [
+        extra(1, organisationname='NA', normalisedname='NA'),
+        extra(1, fulladdress='007', city='Town, "The" Old', postcode='AB1 2CD'),
+        extra(2, organisationname='Line\nbreak', normalisedname='LINE BREAK'),
+        extra(2, registerdate='01/02/2003'),
+        extra(3, organisationname='Other name', normalisedname='OTHER NAME'),
+        extra(3, organisationname='Other name', normalisedname='OTHER NAME'),
+    ]
+    files = [write_input_data_to_tmp_file([charity(1), charity(2), charity(3), charity(4)],
+                                          supplementary, SUB_SPINE_CSV_FIELDS)]
+    sameas = write_csv(str(tmp_path / 'sameas.csv'), [], ["org_id_a", "org_id_b", "source"])
+    oscr_links = write_csv(str(tmp_path / 'oscr-links.csv'), [],
+                           ["org_id_a", "org_id_b", "source"])
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=oscr_links)
+    out = [str(tmp_path / name) for name in ('s.csv', 'x.csv', 'm.csv')]
+    main_orgs.write_out(*out)
+    with open(out[1], 'rb') as f:
+        written = f.read()
+
+    # the original route: csv rows to a file, read back by pandas, de-duplicated, rewritten
+    reference = str(tmp_path / 'reference.csv')
+    with open(reference, "w+", newline='', encoding='utf-8') as f:
+        writer = csv.DictWriter(f, fieldnames=EXTRA_DETAILS_CSV_FIELDS)
+        writer.writeheader()
+        for org in main_orgs._store.values():
+            for row in org.to_extras_csv():
+                writer.writerow({key: row[key] for key in EXTRA_DETAILS_CSV_FIELDS if key in row})
+    df = pd.read_csv(reference)
+    df.drop_duplicates(inplace=True)
+    df.to_csv(reference, index=False)
+    with open(reference, 'rb') as f:
+        expected = f.read()
+
+    assert written == expected
+    assert written.count(b'\n') > 2      # the file is not just a header
+
+
+# ---------------------------------------------------------------------------
+# v1.4 rules R1, R3, R4 and the shared "absorb one main record into another"
+# step used by the pair rules R5-R8 (their candidate-finding is tested in
+# test_pair_rules.py). Switches: spine/rule_switches.py.
+# ---------------------------------------------------------------------------
+
+MERGER_SOURCE = "Charity Commission Register of Mergers"
+
+
+def _ccew(number, name, **overrides):
+    row = sub_spine_entry_creator({
+        "uid" : f"GB-CHC-{number}",
+        "organisationname" : name,
+        "normalisedname" : name.upper(),
+        "source" : "ccew",
+        "source_register" : "Charity Commission for England and Wales",
+        "id_in_source" : f"{number}-0",})
+    row.update(**overrides)
+    return row
+
+
+def _company(number, name, **overrides):
+    row = sub_spine_entry_creator({
+        "uid" : f"GB-COH-{number}",
+        "organisationname" : name,
+        "normalisedname" : name.upper(),
+        "source" : "CH",
+        "source_register" : "Companies House",
+        "id_in_source" : number,})
+    row.update(**overrides)
+    return row
+
+
+def _write_sameas(tmp_path, rows, name='sameas.csv'):
+    return write_csv(str(tmp_path / name),
+                     [{"org_id_a": a, "org_id_b": b, "source": s} for a, b, s in rows],
+                     ["org_id_a", "org_id_b", "source"])
+
+
+def _empty_links(tmp_path):
+    return write_csv(str(tmp_path / 'oscr-links.csv'), [],
+                     ["org_id_a", "org_id_b", "source"])
+
+
+def _write_reference_dir(tmp_path, companies=(), api=(), cios=()):
+    """A miniature raw-data folder holding the three files the pair rules read.
+    companies: (number, is_cic, companytype); api: (number, status, cessation yyyy-mm-dd);
+    cios: (charity number, registration yyyy-mm-dd)."""
+    root = tmp_path / 'raw_data'
+    (root / 'CompaniesHouse').mkdir(parents=True)
+    (root / 'ccew').mkdir()
+    (root / 'FTC_data').mkdir()
+    with open(root / 'CH.all.csv', 'w', newline='', encoding='utf-8') as f:
+        w = csv.writer(f)
+        w.writerow(['uid', 'is_cic', 'companytype'])
+        for number, is_cic, company_type in companies:
+            w.writerow([f'GB-COH-{number}', is_cic, company_type])
+    with open(root / 'CompaniesHouse' / 'ch_adv_scrape_api_refresh_2026-07-18.csv', 'w',
+              newline='', encoding='utf-8') as f:
+        w = csv.writer(f)
+        w.writerow(['company_number', 'company_status', 'company_type', 'date_of_cessation'])
+        for number, status, cessation in api:
+            w.writerow([number, status, '', cessation])
+    with open(root / 'ccew' / 'ccew-publicextract.jul2026.csv', 'w', newline='',
+              encoding='utf-8') as f:
+        w = csv.writer(f)
+        w.writerow(['registered_charity_number', 'linked_charity_number', 'charity_type',
+                    'charity_is_cio', 'date_of_registration'])
+        for number, registered in cios:
+            w.writerow([number, '0', 'CIO', 'True', registered + 'T00:00:00'])
+    return str(root)
+
+
+# ---- R1: merger chains -----------------------------------------------------
+
+def test_merger_chain_final_recipients_follows_chains_and_keeps_both_branches():
+    finals = merger_chain_final_recipients([
+        ("A", "B"), ("B", "C"),          # chain: A and B both end at C
+        ("D", "E"), ("D", "F"),          # one charity, two recipients
+        ("G", "G"),                      # a self-reference is ignored
+        ("X", "Y"), ("Y", "X"),          # a closed loop has no final recipient
+    ])
+    assert finals["A"] == {"C"} and finals["B"] == {"C"}
+    assert finals["D"] == {"E", "F"}
+    assert "G" not in finals
+    assert finals["X"] == set() and finals["Y"] == set()
+
+
+def test_primary_list_is_the_final_recipients_of_merger_chains(tmp_path):
+    rows = [("GB-CHC-1093336", "GB-CHC-297806", MERGER_SOURCE),
+            ("GB-CHC-1000270", "GB-CHC-1093336", MERGER_SOURCE),
+            ("GB-CHC-5", "GB-CHC-6", MERGER_SOURCE),
+            ("GB-CHC-5", "GB-CHC-7", MERGER_SOURCE),
+            ("GB-CHC-8", "GB-CHC-9", "manual")]
+    links, primary = read_dkane_sameas(_write_sameas(tmp_path, rows))
+    assert primary == ["GB-CHC-297806", "GB-CHC-6", "GB-CHC-7"]
+    # every charity in a chain is linked straight to its final recipient
+    assert "GB-CHC-297806" in links["GB-CHC-1000270"]
+    assert "GB-CHC-1000270" in links["GB-CHC-297806"]
+    # a non-merger row adds nothing to the primary list
+    assert "GB-CHC-9" not in primary
+
+
+def _homeless_oxfordshire_inputs():
+    # as the CCEW sub-spine is sorted: live charity first, then most recently removed
+    return [
+        _ccew("297806", "HOMELESS OXFORDSHIRE LIMITED", registerdate="20/10/1987",
+              postcode="OX1 1UL", companyid="02164150"),
+        _ccew("1000270", "LUTHER STREET", registerdate="31/08/1990",
+              removeddate="07/05/2009", postcode="OX1 1TD"),
+        _ccew("1093336", "OXFORD HOMELESS MEDICAL FUND", registerdate="07/08/2002",
+              removeddate="12/12/2007", postcode="OX1 1TD"),
+    ]
+
+
+@pytest.mark.parametrize("sameas_rows", [
+    [("GB-CHC-1000270", "GB-CHC-1093336", MERGER_SOURCE),
+     ("GB-CHC-1093336", "GB-CHC-297806", MERGER_SOURCE)],
+    # the row order that used to leave the middle charity as the main record
+    [("GB-CHC-1093336", "GB-CHC-297806", MERGER_SOURCE),
+     ("GB-CHC-1000270", "GB-CHC-1093336", MERGER_SOURCE)],
+])
+def test_homeless_oxfordshire_chain_ends_under_the_final_recipient(tmp_path, sameas_rows):
+    files = [write_input_data_to_tmp_file(_homeless_oxfordshire_inputs(), [],
+                                          SUB_SPINE_CSV_FIELDS)]
+    main_orgs = process_csvs_to_build_spine(
+        files, sameas_file=_write_sameas(tmp_path, sameas_rows),
+        oscr_links_file=_empty_links(tmp_path))
+
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    main_rows = _rows(main_csv)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-297806']
+    assert main_rows[0]['organisationname'] == 'HOMELESS OXFORDSHIRE LIMITED'
+    assert main_rows[0]['removeddate'] == ''
+    assert {(r['uid'], r['orgB_uid'], r['match_type']) for r in _rows(match_csv)} == {
+        ('GB-CHC-297806', 'GB-CHC-1000270', 'ftc'),
+        ('GB-CHC-297806', 'GB-CHC-1093336', 'ftc')}
+
+
+def test_homeless_oxfordshire_without_rule_r1_stays_under_the_middle_charity(
+        tmp_path, monkeypatch):
+    # documents what the rule changes: with R1 off, the accident of row order decides
+    # (R10 off as well: on its own it too keeps the live charity as the main record -
+    # see test_homeless_oxfordshire_stays_main_under_r10_alone)
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R1,R10')
+    sameas = _write_sameas(tmp_path, [
+        ("GB-CHC-1093336", "GB-CHC-297806", MERGER_SOURCE),
+        ("GB-CHC-1000270", "GB-CHC-1093336", MERGER_SOURCE)])
+    files = [write_input_data_to_tmp_file(_homeless_oxfordshire_inputs(), [],
+                                          SUB_SPINE_CSV_FIELDS)]
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=_empty_links(tmp_path))
+    main_csv, _ = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1093336']
+
+
+def test_homeless_oxfordshire_stays_main_under_r10_alone(tmp_path, monkeypatch):
+    # R1 off, R10 on: row order would hand the group to the removed middle charity,
+    # but the live, incorporated charity is not displaced by a removed one
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R1')
+    sameas = _write_sameas(tmp_path, [
+        ("GB-CHC-1093336", "GB-CHC-297806", MERGER_SOURCE),
+        ("GB-CHC-1000270", "GB-CHC-1093336", MERGER_SOURCE)])
+    files = [write_input_data_to_tmp_file(_homeless_oxfordshire_inputs(), [],
+                                          SUB_SPINE_CSV_FIELDS)]
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=_empty_links(tmp_path))
+    main_csv, _ = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-297806']
+
+
+def _crossroads_build(tmp_path, company_name="Redbridge Crossroads - Caring for Carers"):
+    """The Crossroads pattern. A charitable company is on the charity register
+    (1005208) and at Companies House (02647932) under one name, and a CQC provider
+    record cites both numbers. The Register of Mergers says the charity transferred to
+    East Midlands Crossroads (1051649), so with R1 the charity sits inside 1051649."""
+    ccew_rows = [
+        _ccew("1051649", "EAST MIDLANDS CROSSROADS CARING FOR CARERS",
+              registerdate="22/12/1995", postcode="NG5 1AP"),
+        _ccew("1005208", "REDBRIDGE CROSSROADS CARING FOR CARERS",
+              registerdate="24/10/1991", removeddate="21/04/2020", postcode="RM6 4XH"),
+    ]
+    ch_row = _company("02647932", company_name,
+                      normalisedname=company_name.upper().replace(" - ", " "),
+                      registerdate="23/09/1991", removeddate="17/03/2020")
+    cqc_row = make_cqc_row(uid="GB-CQC-1-119227578", id_in_source="1-119227578",
+                           organisationname="Redbridge Crossroads - Caring for Carers",
+                           normalisedname="REDBRIDGE CROSSROADS CARING FOR CARERS",
+                           companyid="02647932", charitynumber="1005208")
+    files = [
+        write_input_data_to_tmp_file(ccew_rows, [], SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([ch_row], [], SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([cqc_row], [], SUB_SPINE_CSV_FIELDS + ['charitynumber']),
+    ]
+    sameas = _write_sameas(tmp_path, [("GB-CHC-1005208", "GB-CHC-1051649", MERGER_SOURCE)])
+    return process_csvs_to_build_spine(files, sameas_file=sameas,
+                                       oscr_links_file=_empty_links(tmp_path))
+
+
+def test_company_follows_its_transferred_charity_into_the_final_recipient(tmp_path):
+    main_orgs = _crossroads_build(tmp_path)
+
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1051649']
+    assert main_orgs.merged_uid_aliases == {'GB-COH-02647932': 'GB-CHC-1051649'}
+    links = {(r['uid'], r['orgB_uid'], r['match_type']) for r in _rows(match_csv)}
+    assert ('GB-CHC-1051649', 'GB-CHC-1005208', 'ftc') in links
+    assert ('GB-CHC-1051649', 'GB-COH-02647932', 'merge via bridge') in links
+    # the bridging CQC record sits on the final recipient too, with its own match types
+    assert ('GB-CHC-1051649', 'GB-CQC-1-119227578', 'companyid - cqc') in links
+    assert ('GB-CHC-1051649', 'GB-CQC-1-119227578', 'name - care') in links
+    assert not [r for r in _rows(match_csv) if r['uid'] == '']
+
+
+def test_company_does_not_follow_when_the_evidence_would_not_have_merged_it(tmp_path):
+    # same evidence test as an ordinary bridge merge: a differently named company cited
+    # by the CQC record (a trustee company, say) stays a separate main record
+    main_orgs = _crossroads_build(
+        tmp_path, company_name="Redbridge Crossroads Corporate Trustee Limited")
+
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1051649', 'GB-COH-02647932']
+    assert not [r for r in _rows(match_csv) if r['match_type'] == 'merge via bridge']
+
+
+def test_company_following_its_charity_is_under_the_r1_switch(tmp_path, monkeypatch):
+    # With R1 off the old row-order rule still puts 1005208 under 1051649 in this
+    # two-charity chain, but the company is not carried along with it.
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R1')
+    main_orgs = _crossroads_build(tmp_path)
+
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    assert [r['uid'] for r in _rows(main_csv)] == ['GB-CHC-1051649', 'GB-COH-02647932']
+    assert not [r for r in _rows(match_csv) if r['match_type'] == 'merge via bridge']
+
+
+# ---- R10: main record among charities joined by an 'ftc' link ---------------
+
+def _r10_build(tmp_path, ccew_rows, sameas_rows, **kwargs):
+    files = [write_input_data_to_tmp_file(ccew_rows, [], SUB_SPINE_CSV_FIELDS)]
+    main_orgs = process_csvs_to_build_spine(
+        files, sameas_file=_write_sameas(tmp_path, sameas_rows),
+        oscr_links_file=_empty_links(tmp_path), **kwargs)
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    return _rows(main_csv), _rows(match_csv)
+
+
+# Find that Charity lists each of these mergers the wrong way round: the row says the
+# charity still on the register transferred to the removed one. (live, removed)
+R10_REVERSED_MERGERS = [
+    (("1077722", "FAMILY LIVES"), ("1120107", "BULLYING UK")),
+    (("1174402", "CYNTHIA SPENCER HOSPICE"), ("1002926", "CYNTHIA SPENCER HOSPICE APPEAL")),
+]
+
+
+def _reversed_merger(live, removed):
+    # as the CCEW sub-spine is sorted: the live charity first
+    ccew_rows = [_ccew(*live, registerdate="01/02/2000"),
+                 _ccew(*removed, registerdate="01/02/1995", removeddate="03/04/2018")]
+    sameas_rows = [(f"GB-CHC-{live[0]}", f"GB-CHC-{removed[0]}", MERGER_SOURCE)]
+    return ccew_rows, sameas_rows
+
+
+@pytest.mark.parametrize("live, removed", R10_REVERSED_MERGERS)
+def test_r10_live_charity_beats_a_removed_final_recipient(tmp_path, live, removed):
+    main_rows, match_rows = _r10_build(tmp_path, *_reversed_merger(live, removed))
+    assert [r['uid'] for r in main_rows] == [f'GB-CHC-{live[0]}']
+    assert main_rows[0]['removeddate'] == ''
+    assert main_rows[0]['registerdate'] == '01/02/1995'     # earliest date, unchanged
+    assert [(r['uid'], r['orgB_uid'], r['match_type']) for r in match_rows] == [
+        (f'GB-CHC-{live[0]}', f'GB-CHC-{removed[0]}', 'ftc')]
+
+
+@pytest.mark.parametrize("live, removed", R10_REVERSED_MERGERS)
+def test_r10_off_keeps_the_removed_final_recipient_as_main(tmp_path, monkeypatch,
+                                                           live, removed):
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R10')
+    main_rows, _ = _r10_build(tmp_path, *_reversed_merger(live, removed))
+    assert [r['uid'] for r in main_rows] == [f'GB-CHC-{removed[0]}']
+
+
+def _dogs_trust(tmp_path):
+    # both on the register; 1167663 is a CIO (no company number), 227523 unincorporated.
+    # Newest registration first, as the sub-spine is sorted. The merger row makes the
+    # unincorporated charity the "final recipient".
+    ccew_rows = [_ccew("1167663", "DOGS TRUST", registerdate="09/06/2016"),
+                 _ccew("227523", "DOGS TRUST LEGACY", registerdate="13/03/1964")]
+    sameas_rows = [("GB-CHC-1167663", "GB-CHC-227523", MERGER_SOURCE)]
+    reference_dir = _write_reference_dir(tmp_path, cios=[("1167663", "2016-06-09")])
+    return ccew_rows, sameas_rows, reference_dir
+
+
+def test_r10_cio_beats_an_unincorporated_charity_when_both_are_live(tmp_path):
+    ccew_rows, sameas_rows, reference_dir = _dogs_trust(tmp_path)
+    main_rows, _ = _r10_build(tmp_path, ccew_rows, sameas_rows,
+                              pair_rule_reference_dir=reference_dir)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-1167663']
+
+
+def test_r10_off_leaves_dogs_trust_under_the_merger_recipient(tmp_path, monkeypatch):
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R10')
+    ccew_rows, sameas_rows, reference_dir = _dogs_trust(tmp_path)
+    main_rows, _ = _r10_build(tmp_path, ccew_rows, sameas_rows,
+                              pair_rule_reference_dir=reference_dir)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-227523']
+
+
+def test_r10_incorporated_charity_loaded_second_takes_over(tmp_path, monkeypatch):
+    # a plain same-as row (no merger): load order would leave the unincorporated
+    # charity as main; the one with a company number takes over, and what the first
+    # had already absorbed moves with it
+    ccew_rows = [_ccew("300", "NEW TRUST", registerdate="01/01/2020"),
+                 _ccew("200", "OLD FUND", registerdate="01/01/2010",
+                       removeddate="01/01/2015"),
+                 _ccew("100", "OLD TRUST LIMITED", registerdate="01/01/1990",
+                       companyid="01234567")]
+    ccew_rows = [ccew_rows[0], ccew_rows[2], ccew_rows[1]]     # live first
+    sameas_rows = [("GB-CHC-300", "GB-CHC-100", "manual"),
+                   ("GB-CHC-300", "GB-CHC-200", "manual")]
+    main_rows, match_rows = _r10_build(tmp_path, ccew_rows, sameas_rows)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-100']
+    assert {(r['uid'], r['orgB_uid']) for r in match_rows} == {
+        ('GB-CHC-100', 'GB-CHC-300'), ('GB-CHC-100', 'GB-CHC-200')}
+
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R10')
+    main_rows, _ = _r10_build(tmp_path, ccew_rows, sameas_rows)
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-300']
+
+
+@pytest.mark.parametrize("removed_order", [("500", "400"), ("400", "500")])
+def test_r10_whole_merger_group_ends_under_the_live_charity(tmp_path, removed_order):
+    # live 300 and removed 400 both "transferred" to removed 500. Whichever removed
+    # charity is read first, all three end as one record under the live one, as they
+    # ended as one record under 500 before.
+    removed = {"500": _ccew("500", "RECIPIENT", removeddate="01/01/2019"),
+               "400": _ccew("400", "OTHER GIVER", removeddate="01/01/2019")}
+    ccew_rows = [_ccew("300", "LIVE GIVER")] + [removed[n] for n in removed_order]
+    main_rows, match_rows = _r10_build(tmp_path, ccew_rows, [
+        ("GB-CHC-300", "GB-CHC-500", MERGER_SOURCE),
+        ("GB-CHC-400", "GB-CHC-500", MERGER_SOURCE)])
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-300']
+    assert main_rows[0]['removeddate'] == ''
+    assert {(r['uid'], r['orgB_uid'], r['match_type']) for r in match_rows} == {
+        ('GB-CHC-300', 'GB-CHC-400', 'ftc'), ('GB-CHC-300', 'GB-CHC-500', 'ftc')}
+
+
+def test_r10_no_difference_leaves_the_r1_choice(tmp_path):
+    # both live, both unincorporated: the Register-of-Mergers recipient stays main
+    ccew_rows = [_ccew("300", "GIVER", registerdate="01/01/2020"),
+                 _ccew("100", "RECEIVER", registerdate="01/01/1990")]
+    main_rows, _ = _r10_build(tmp_path, ccew_rows,
+                              [("GB-CHC-300", "GB-CHC-100", MERGER_SOURCE)])
+    assert [r['uid'] for r in main_rows] == ['GB-CHC-100']
+
+
+def _reversed_crossroads_build(tmp_path, cqc_names):
+    """The Crossroads pattern with the merger row the wrong way round: the Register of
+    Mergers row makes the REMOVED charity 1005208 the final recipient of the live
+    charity 1051649. A company and a CQC provider record name the charity `cqc_names`
+    ((number, name)); the company carries that charity's name."""
+    ccew_rows = [
+        _ccew("1051649", "EAST MIDLANDS CROSSROADS CARING FOR CARERS",
+              registerdate="22/12/1995", postcode="NG5 1AP"),
+        _ccew("1005208", "REDBRIDGE CROSSROADS CARING FOR CARERS",
+              registerdate="24/10/1991", removeddate="21/04/2020", postcode="RM6 4XH"),
+    ]
+    number, name = cqc_names
+    ch_row = _company("02647932", name, registerdate="23/09/1991")
+    cqc_row = make_cqc_row(uid="GB-CQC-1-119227578", id_in_source="1-119227578",
+                           organisationname=name, normalisedname=name.upper(),
+                           companyid="02647932", charitynumber=number)
+    files = [
+        write_input_data_to_tmp_file(ccew_rows, [], SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([ch_row], [], SUB_SPINE_CSV_FIELDS),
+        write_input_data_to_tmp_file([cqc_row], [], SUB_SPINE_CSV_FIELDS + ['charitynumber']),
+    ]
+    sameas = _write_sameas(tmp_path, [("GB-CHC-1051649", "GB-CHC-1005208", MERGER_SOURCE)])
+    main_orgs = process_csvs_to_build_spine(files, sameas_file=sameas,
+                                            oscr_links_file=_empty_links(tmp_path))
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    links = {(r['uid'], r['orgB_uid'], r['match_type']) for r in _rows(match_csv)}
+    return [r['uid'] for r in _rows(main_csv)], links
+
+
+@pytest.mark.parametrize("cqc_names", [
+    ("1051649", "EAST MIDLANDS CROSSROADS CARING FOR CARERS"),   # the live transferor
+    ("1005208", "REDBRIDGE CROSSROADS CARING FOR CARERS"),       # the removed recipient
+])
+def test_r10_bridge_merged_company_follows_its_charity_to_the_new_main(tmp_path, cqc_names):
+    main_uids, links = _reversed_crossroads_build(tmp_path, cqc_names)
+    assert main_uids == ['GB-CHC-1051649']
+    assert ('GB-CHC-1051649', 'GB-CHC-1005208', 'ftc') in links
+    assert ('GB-CHC-1051649', 'GB-COH-02647932', 'merge via bridge') in links
+
+
+def test_r10_off_company_follows_its_charity_to_the_r1_final_recipient(tmp_path, monkeypatch):
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R10')
+    main_uids, links = _reversed_crossroads_build(
+        tmp_path, ("1051649", "EAST MIDLANDS CROSSROADS CARING FOR CARERS"))
+    assert main_uids == ['GB-CHC-1005208']
+    assert ('GB-CHC-1005208', 'GB-COH-02647932', 'merge via bridge') in links
+
+
+# ---- R3: Find that Charity correction list ---------------------------------
+
+def _write_corrections(tmp_path, rows):
+    return write_csv(str(tmp_path / 'corrections.csv'), rows, LINK_CORRECTION_FIELDS)
+
+
+def test_link_correction_replace_and_drop(tmp_path):
+    sameas = _write_sameas(tmp_path, [
+        ("GB-CHC-1009261", "GB-CHC-802834", MERGER_SOURCE),
+        ("GB-CHC-1", "GB-CHC-2", "manual"),
+        ("GB-CHC-3", "GB-CHC-4", "manual")])
+    corrections = _write_corrections(tmp_path, [
+        {"org_id_a": "GB-CHC-1009261", "org_id_b": "GB-CHC-802834", "action": "replace",
+         "replacement_id": "GB-CHC-802384", "reason": "transposed digits", "source_doc": "x"},
+        {"org_id_a": "GB-CHC-1", "org_id_b": "GB-CHC-2", "action": "drop",
+         "replacement_id": "", "reason": "wrong", "source_doc": "x"}])
+
+    links, primary = read_dkane_sameas(sameas, corrections_file=corrections)
+    assert links["GB-CHC-1009261"] == {"GB-CHC-802384"}
+    assert "GB-CHC-802834" not in links
+    assert "GB-CHC-1" not in links and "GB-CHC-2" not in links
+    assert links["GB-CHC-3"] == {"GB-CHC-4"}
+    # the corrected merger row also decides the primary charity
+    assert primary == ["GB-CHC-802384"]
+
+    uncorrected, _ = read_dkane_sameas(sameas)
+    assert uncorrected["GB-CHC-1009261"] == {"GB-CHC-802834"}
+
+
+def test_link_correction_with_a_bad_action_stops_the_build(tmp_path):
+    corrections = _write_corrections(tmp_path, [
+        {"org_id_a": "GB-CHC-1", "org_id_b": "GB-CHC-2", "action": "swap",
+         "replacement_id": "", "reason": "", "source_doc": ""}])
+    with pytest.raises(ValueError, match="action must be"):
+        read_link_corrections(corrections)
+
+
+def test_shipped_correction_list_is_readable_and_holds_the_depaul_fix():
+    rows = read_link_corrections(FTC_CORRECTIONS_FILE)
+    assert {(r['org_id_a'], r['org_id_b'], r['action'], r['replacement_id'])
+            for r in rows} >= {
+        ('GB-CHC-1009261', 'GB-CHC-802834', 'replace', 'GB-CHC-802384'),
+        ('GB-CHC-1082066', 'GB-CHC-802834', 'replace', 'GB-CHC-802384')}
+
+
+def test_rule_r3_switch_stops_the_shipped_list_being_applied(tmp_path, monkeypatch):
+    sameas = _write_sameas(tmp_path, [("GB-CHC-1009261", "GB-CHC-802834", MERGER_SOURCE)])
+    import spine.build_public_spine as build_module
+    load_linkage_tables(sameas_file=sameas, oscr_links_file=_empty_links(tmp_path))
+    assert build_module.ftc_dict["GB-CHC-1009261"] == {"GB-CHC-802384"}
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R3')
+    load_linkage_tables(sameas_file=sameas, oscr_links_file=_empty_links(tmp_path))
+    assert build_module.ftc_dict["GB-CHC-1009261"] == {"GB-CHC-802834"}
+    load_linkage_tables(allow_missing_linkage=True, sameas_file='no_such.csv',
+                        oscr_links_file='no_such.csv')
+
+
+# ---- R4: postcode fill -----------------------------------------------------
+
+CCEW_REGISTER = "Charity Commission for England and Wales"
+
+
+def _runnymede(extras):
+    return CoreOrganisation(
+        uid="GB-CHC-1063609", organisationname="THE RUNNYMEDE TRUST",
+        normalisedname="THE RUNNYMEDE TRUST",
+        fulladdress="BK 207, BRICKFIELDS, 37 CREMER ST", city="", postcode="",
+        companyid="03409935", registerdate="25/07/1997", removeddate="", source="ccew",
+        source_register=CCEW_REGISTER, id_in_source="1063609-0", extras=extras)
+
+
+def test_blank_postcode_is_filled_from_the_row_repeating_the_main_address():
+    org = _runnymede([
+        ExtraInfo(uid="GB-CHC-1063609", fulladdress="7 PLOUGH YARD, SHOREDITCH, LONDON",
+                  postcode="EC2A 3LP", source_register=CCEW_REGISTER),
+        ExtraInfo(uid="GB-CHC-1063609",
+                  fulladdress="BK 207, BRICKFIELDS, 37 CREMER ST, LONDON",
+                  city="LONDON", postcode="E2 8HD", source_register=CCEW_REGISTER),
+    ])
+    org.sort_extras()
+    assert org.postcode == "E2 8HD"
+    assert org.city == "LONDON"
+    # the other address keeps its own postcode in the supplementary rows
+    assert "EC2A 3LP" in {x.postcode for x in org.extras}
+
+
+def test_repeated_address_is_recognised_despite_stray_punctuation():
+    org = _runnymede([
+        ExtraInfo(uid="GB-CHC-1063609", fulladdress="7 PLOUGH YARD, SHOREDITCH, LONDON",
+                  postcode="EC2A 3LP", source_register=CCEW_REGISTER),
+        ExtraInfo(uid="GB-CHC-1063609",
+                  fulladdress="BK 207,, BRICKFIELDS,37 CREMER ST, LONDON",
+                  postcode="E2 8HD", source_register=CCEW_REGISTER),
+    ])
+    org.sort_extras()
+    assert org.postcode == "E2 8HD"
+
+
+def test_blank_postcode_falls_back_to_the_first_own_row_with_a_postcode():
+    org = _runnymede([
+        ExtraInfo(uid="GB-CHC-1063609", fulladdress="STRUTT AND PARKER, ST ALBANS",
+                  postcode="AL1 3NA", source_register=CCEW_REGISTER),
+        ExtraInfo(uid="GB-CHC-1063609", fulladdress="15 LONDON ROAD, ST ALBANS",
+                  postcode="AL1 1LA", source_register=CCEW_REGISTER),
+    ])
+    org.sort_extras()
+    assert org.postcode == "AL1 1LA"     # first in the stable (alphabetical) row order
+
+
+def test_postcode_is_never_taken_from_an_absorbed_records_rows():
+    org = _runnymede([
+        ExtraInfo(uid="GB-COH-03409935", fulladdress="1 COMPANY STREET",
+                  postcode="ZZ1 1ZZ", source_register="Companies House"),
+    ])
+    org.sort_extras()
+    assert org.postcode == ""
+
+
+def test_existing_postcode_is_left_alone_and_rule_r4_can_be_switched_off(monkeypatch):
+    extras = [ExtraInfo(uid="GB-CHC-1063609", fulladdress="7 PLOUGH YARD",
+                        postcode="EC2A 3LP", source_register=CCEW_REGISTER)]
+    kept = _runnymede(list(extras))
+    kept.postcode = "N1 1AA"
+    kept.sort_extras()
+    assert kept.postcode == "N1 1AA"
+
+    monkeypatch.setenv('SPINE_DISABLE_RULES', 'R4')
+    off = _runnymede(list(extras))
+    off.sort_extras()
+    assert off.postcode == ""
+
+
+# ---- the shared absorb step, and R5-R8 end to end ---------------------------
+
+def test_absorb_main_record_moves_everything_and_keeps_the_match_table_sane(tmp_path):
+    # a charity and a company that are separate main records; the company has already
+    # absorbed a co-op record. Folding the company into the charity must carry the
+    # co-op across and leave one main row.
+    charity = _ccew("500", "Alpha Trust", postcode="AB1 2CD")
+    company = _company("00000500", "Alpha Trustee Limited", postcode="AB1 2CD",
+                       removeddate="01/02/2020")
+    coop = sub_spine_entry_creator({
+        "uid" : "GB-COOP-R1", "organisationname" : "Alpha Co-op",
+        "normalisedname" : "ALPHA CO OP", "source" : "coops",
+        "source_register" : "Co-operatives UK", "id_in_source" : "R1",
+        "companyid" : "00000500"})
+    files = [write_input_data_to_tmp_file([charity], [], SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file([company], [], SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file([coop], [], SUB_SPINE_CSV_FIELDS)]
+    main_orgs = build_spine_for_test(files)
+    assert sorted(main_orgs._store) == ['GB-CHC-500', 'GB-COH-00000500']
+
+    survivor = main_orgs._store['GB-CHC-500']
+    loser = main_orgs._store['GB-COH-00000500']
+    main_orgs.remove_from_stores(survivor)
+    main_orgs.absorb_main_record(survivor, loser, 'name - trustee company')
+    main_orgs.add_to_stores(survivor)
+
+    assert sorted(main_orgs._store) == ['GB-CHC-500']
+    assert main_orgs.merged_uid_aliases == {'GB-COH-00000500': 'GB-CHC-500'}
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    _assert_match_table_is_sane(match_csv, main_csv)
+    assert {(r['uid'], r['orgB_uid'], r['match_type']) for r in _rows(match_csv)} == {
+        ('GB-CHC-500', 'GB-COH-00000500', 'name - trustee company'),
+        ('GB-CHC-500', 'GB-COOP-R1', 'companyid - coop mutual')}
+    # the charity is live, so the company's removal date does not close it
+    assert _rows(main_csv)[0]['removeddate'] == ''
+
+
+def _pair_rule_build(tmp_path, monkeypatch=None, disable=''):
+    """One small build exercising all four pair rules."""
+    if monkeypatch is not None:
+        monkeypatch.setenv('SPINE_DISABLE_RULES', disable)
+    ccew_rows = [
+        # R6: charity + its trustee company at the same postcode
+        _ccew("600", "Quintin Hogg Trust", postcode="WC2A 3LH"),
+        # R7: charity named with a company by a CQC provider, same postcode
+        _ccew("700", "Harbour Care", postcode="PL1 1AA"),
+        # R8: a CIO registered the day its CIC was removed
+        _ccew("800", "Canal Arts", postcode="B1 1BB", registerdate="01/03/2020"),
+        # R5: a charity with a Co-operatives UK twin
+        _ccew("900", "Redditch Co-operative Homes", postcode="B70 6QG"),
+    ]
+    company_rows = [
+        _company("06000000", "Quintin Hogg Trustee Company", postcode="WC2A 3LH"),
+        _company("07000000", "Harbour Residential Services Limited", postcode="PL1 1AA"),
+        _company("08000000", "Canal Arts C.I.C.", normalisedname="CANAL ARTS CIC",
+                 postcode="B9 9ZZ", removeddate="01/03/2020", is_cic="True"),
+    ]
+    coop_rows = [sub_spine_entry_creator({
+        "uid" : "GB-COOP-R001334", "organisationname" : "Redditch Co-operative Homes",
+        "normalisedname" : "REDDITCH CO OPERATIVE HOMES", "postcode" : "B70 6QG",
+        "source" : "coops", "source_register" : "Co-operatives UK",
+        "id_in_source" : "R001334"})]
+    cqc_rows = [make_cqc_row(uid="GB-CQC-1-7", id_in_source="1-7",
+                             organisationname="Harbour Care Homes",
+                             normalisedname="HARBOUR CARE HOMES",
+                             companyid="07000000", charitynumber="700")]
+    files = [write_input_data_to_tmp_file(ccew_rows, [], SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file(company_rows, [], SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file(coop_rows, [], SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file(cqc_rows, [],
+                                          SUB_SPINE_CSV_FIELDS + ['charitynumber'])]
+    reference_dir = _write_reference_dir(
+        tmp_path,
+        companies=[("06000000", "False", "private-limited-guarant-nsc"),
+                   ("07000000", "False", "private-limited-guarant-nsc"),
+                   ("08000000", "True", "community-interest-company")],
+        api=[("08000000", "converted-closed", "2020-03-01")],
+        cios=[("800", "2020-03-01")])
+    main_orgs = process_csvs_to_build_spine(
+        files, sameas_file=_write_sameas(tmp_path, []),
+        oscr_links_file=_empty_links(tmp_path), pair_rule_reference_dir=reference_dir)
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    _assert_match_table_is_sane(match_csv, main_csv)
+    return main_orgs, _rows(main_csv), _rows(match_csv)
+
+
+def test_pair_rules_fold_each_pair_under_the_right_main_record(tmp_path):
+    main_orgs, main_rows, match_rows = _pair_rule_build(tmp_path)
+    assert sorted(r['uid'] for r in main_rows) == [
+        'GB-CHC-600', 'GB-CHC-700', 'GB-CHC-800', 'GB-CHC-900']
+    absorbed = {(r['uid'], r['orgB_uid'], r['match_type'])
+                for r in match_rows if r['uid']}
+    assert ('GB-CHC-900', 'GB-COOP-R001334', 'name - coop') in absorbed
+    assert ('GB-CHC-600', 'GB-COH-06000000', 'name - trustee company') in absorbed
+    assert ('GB-CHC-700', 'GB-COH-07000000',
+            'charity and company numbers - cqc') in absorbed
+    assert ('GB-CHC-800', 'GB-COH-08000000', 'cic converted to cio') in absorbed
+    assert [e['outcome'] for e in main_orgs.pair_rule_log] == ['merged'] * 4
+    # the CIO stays the main record and stays open
+    cio = next(r for r in main_rows if r['uid'] == 'GB-CHC-800')
+    assert cio['organisationname'] == 'Canal Arts' and cio['removeddate'] == ''
+    # ... and is not flagged a CIC because of the company it converted from
+    assert cio['is_cic'] == 'False'
+
+
+@pytest.mark.parametrize("rule, kept_apart", [
+    ("R5", "GB-COOP-R001334"), ("R6", "GB-COH-06000000"),
+    ("R7", "GB-COH-07000000"), ("R8", "GB-COH-08000000")])
+def test_each_pair_rule_has_its_own_switch(tmp_path, monkeypatch, rule, kept_apart):
+    _, main_rows, match_rows = _pair_rule_build(tmp_path, monkeypatch, disable=rule)
+    main_uids = {r['uid'] for r in main_rows}
+    assert kept_apart in main_uids
+    assert len(main_uids) == 5       # only the switched-off pair stays apart
+
+
+def test_pair_rules_are_skipped_quietly_when_nothing_needs_the_reference_files(tmp_path):
+    # no charity/company pair at all: the reference folder is never opened, so a build
+    # pointed at a folder without the files still succeeds
+    files = [write_input_data_to_tmp_file([_ccew("1", "Solo Charity")], [],
+                                          SUB_SPINE_CSV_FIELDS)]
+    main_orgs = process_csvs_to_build_spine(
+        files, sameas_file=_write_sameas(tmp_path, []),
+        oscr_links_file=_empty_links(tmp_path),
+        pair_rule_reference_dir=str(tmp_path / 'nowhere'))
+    assert main_orgs.pair_rule_log == []
+
+
+def test_missing_reference_files_stop_the_build_when_a_rule_needs_them(tmp_path):
+    files = [write_input_data_to_tmp_file(
+                 [_ccew("600", "Quintin Hogg Trust", postcode="WC2A 3LH")], [],
+                 SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file(
+                 [_company("06000000", "Quintin Hogg Trustee Company",
+                           postcode="WC2A 3LH")], [], SUB_SPINE_CSV_FIELDS)]
+    with pytest.raises(RuntimeError, match="reference file"):
+        process_csvs_to_build_spine(
+            files, sameas_file=_write_sameas(tmp_path, []),
+            oscr_links_file=_empty_links(tmp_path),
+            pair_rule_reference_dir=str(tmp_path / 'nowhere'))
+
+
+def test_a_pair_whose_record_was_already_absorbed_is_skipped_not_merged_twice(tmp_path):
+    from spine.pair_rules import ProposedMerge
+    files = [write_input_data_to_tmp_file(
+                 [_ccew("1", "One"), _ccew("2", "Two")], [], SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file(
+                 [_company("00000003", "Three Limited")], [], SUB_SPINE_CSV_FIELDS)]
+    main_orgs = build_spine_for_test(files)
+    log = main_orgs.apply_pair_merges([
+        ProposedMerge('R6', 'name - trustee company', 'GB-CHC-1', 'GB-COH-00000003'),
+        ProposedMerge('R8', 'cic converted to cio', 'GB-CHC-2', 'GB-COH-00000003')])
+    assert [e['outcome'].split(':')[0] for e in log] == ['merged', 'skipped']
+    assert sorted(main_orgs._store) == ['GB-CHC-1', 'GB-CHC-2']
+
+
+# ---- R9: company numbers read from charity accounts --------------------------
+
+def _write_accounts_file(tmp_path, rows):
+    path = tmp_path / 'accounts_matches.csv'
+    with open(path, 'w', newline='', encoding='utf-8') as f:
+        w = csv.writer(f)
+        w.writerow(['uid', 'orgA_id_in_source', 'orgA_source', 'orgA_uid',
+                    'orgB_id_in_source', 'orgB_source', 'orgB_uid', 'match_type',
+                    'charity_number', 'company_number'])
+        for source, charity_number, company_number in rows:
+            # the uid columns deliberately name an OLD release's records: they must
+            # not be used
+            w.writerow(['GB-CHC-OLD', '', source, 'GB-CHC-OLD', company_number, 'CH',
+                        'GB-COH-OLD', 'companyid - accounts regex', charity_number,
+                        company_number])
+    return [str(path)]
+
+
+def _accounts_build(tmp_path, monkeypatch=None, disable=''):
+    if monkeypatch is not None:
+        monkeypatch.setenv('SPINE_DISABLE_RULES', disable)
+    ccew_rows = [_ccew("10", "Alpha Charity"), _ccew("20", "Beta Charity"),
+                 _ccew("30", "Gamma Charity", companyid="00000030"),
+                 _ccew("40", "Delta Charity"),
+                 _ccew("50", "Epsilon Charity", companyid="00000050")]
+    oscr_rows = [sub_spine_entry_creator({
+        "uid" : "GB-SC-SC000060", "organisationname" : "Zeta Charity",
+        "normalisedname" : "ZETA CHARITY", "source" : "OSCR",
+        "source_register" : "Scottish Charity Register", "id_in_source" : "SC000060"})]
+    company_rows = [_company("00000010", "Alpha Trading Limited"),
+                    _company("00000030", "Gamma Limited"),       # joins 30 by its number
+                    _company("00000050", "Epsilon Limited"),     # joins 50 by its number
+                    _company("SC000061", "Zeta Limited")]
+    files = [write_input_data_to_tmp_file(ccew_rows, [], SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file(oscr_rows, [], SUB_SPINE_CSV_FIELDS),
+             write_input_data_to_tmp_file(company_rows, [], SUB_SPINE_CSV_FIELDS)]
+    accounts = _write_accounts_file(tmp_path, [
+        ("ccew", "10", "00000010"),       # two main records: merged
+        ("ccew", "20", "00000099"),       # no Companies House record: number only
+        ("ccew", "30", "00000030"),       # already one record
+        ("ccew", "40", "00000050"),       # company already under another charity
+        ("OSCR", "SC000060", "SC000061"), # Scottish charity
+        ("ccew", "999", "00000010"),      # charity not in the build
+    ])
+    main_orgs = process_csvs_to_build_spine(
+        files, sameas_file=_write_sameas(tmp_path, []),
+        oscr_links_file=_empty_links(tmp_path), allow_missing_linkage=True,
+        accounts_company_number_files=accounts)
+    main_csv, match_csv = write_spine_and_read(main_orgs)
+    _assert_match_table_is_sane(match_csv, main_csv)
+    return main_orgs, _rows(main_csv), _rows(match_csv)
+
+
+def test_accounts_company_number_folds_the_company_into_the_charity(tmp_path):
+    main_orgs, main_rows, match_rows = _accounts_build(tmp_path)
+    assert sorted(r['uid'] for r in main_rows) == [
+        'GB-CHC-10', 'GB-CHC-20', 'GB-CHC-30', 'GB-CHC-40', 'GB-CHC-50', 'GB-SC-SC000060']
+    absorbed = {(r['uid'], r['orgB_uid'], r['match_type']) for r in match_rows if r['uid']}
+    assert ('GB-CHC-10', 'GB-COH-00000010', 'companyid - accounts regex') in absorbed
+    assert ('GB-SC-SC000060', 'GB-COH-SC000061', 'companyid - accounts regex') in absorbed
+    # the company already under charity 50 stays there
+    assert ('GB-CHC-50', 'GB-COH-00000050', 'companyid - id_in_source') in absorbed
+    outcomes = {e['detail']: e['outcome'] for e in main_orgs.pair_rule_log}
+    assert outcomes['accounts of GB-CHC-10'] == 'merged'
+    assert outcomes['accounts of GB-SC-SC000060'] == 'merged'
+    assert outcomes['accounts of GB-CHC-20'].startswith('not merged: no Companies House record')
+    assert outcomes['accounts of GB-CHC-30'] == 'not merged: the two are already one record'
+    assert outcomes['accounts of GB-CHC-40'] == (
+        'skipped: company already absorbed into a different main record (GB-CHC-50)')
+    # the pair whose charity is not in the build is not logged
+    assert len(main_orgs.pair_rule_log) == 5
+
+
+def test_rule_r9_can_be_switched_off(tmp_path, monkeypatch):
+    main_orgs, main_rows, _ = _accounts_build(tmp_path, monkeypatch, disable='R9')
+    assert 'GB-COH-00000010' in {r['uid'] for r in main_rows}
+    assert main_orgs.pair_rule_log == []
+
+
+def test_shipped_accounts_files_are_readable():
+    from spine.pair_rules import read_accounts_company_numbers
+    pairs = read_accounts_company_numbers(ACCOUNTS_COMPANY_NUMBER_FILES)
+    assert len(pairs) > 2000
+    assert {p[0].split('-')[1] for p in pairs} == {'CHC', 'NIC', 'SC'}
+    assert all(c.startswith('GB-COH-') for _, c in pairs)

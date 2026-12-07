@@ -9,7 +9,13 @@ match row, not simply vanish.
 
 It writes a markdown report (delta-report.md) and a set of supporting CSVs into
 OUT_DIR.  Nothing is read except the four release files, so the comparison is
-reproducible from published artefacts alone.
+reproducible from published artefacts alone - with one optional extra: if the new
+release directory holds the publish filter's log of withheld records
+(internal/TSCS_spine.excluded.csv in a packaged release, TSCS_spine.excluded.csv in
+a build directory), organisations that left the spine because they were deliberately
+withheld are reported as "withheld by publish filter" rather than LOST. If the
+pre-filter matches file (TSCS_spine.matches.prefilter.csv) sits in the same place,
+organisations absorbed into a withheld record are reported the same way.
 
 Usage:
     python compare_releases.py PRIOR_DIR NEW_DIR OUT_DIR
@@ -23,6 +29,11 @@ from collections import Counter
 
 import pandas as pd
 
+try:  # run as "python -m spine.compare_releases" or imported as a package
+    from spine.release_io import absorbed_into_withheld, read_str_csv
+except ImportError:  # run as "python spine/compare_releases.py" (RUNBOOK usage)
+    from release_io import absorbed_into_withheld, read_str_csv
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -33,6 +44,13 @@ SUPP_FILE = "TSCS_spine.supplementary.csv"
 SIC_FILE = "TSCS_spine.SIC_codes.csv"
 
 RELEASE_FILES = [SPINE_FILE, MATCHES_FILE, SUPP_FILE, SIC_FILE]
+
+# The publish filter's log of main records it withheld (optional).
+EXCLUDED_FILE = "TSCS_spine.excluded.csv"
+# The matches file as it stood before the filter (optional): shows which
+# organisations had been absorbed into a withheld main record.
+PREFILTER_MATCHES_FILE = "TSCS_spine.matches.prefilter.csv"
+WITHHELD_STATUS = "withheld by publish filter"
 
 # Longest prefixes first so that GB-COH-NI wins over GB-COH-.
 UID_PREFIXES = [
@@ -81,8 +99,6 @@ MATCH_COLS = [
     "match_type",
 ]
 
-NEW_MATCH_TYPES = ["name - ni charity", "merge via bridge"]
-
 BRIDGE_TYPE = "merge via bridge"
 
 SAMPLE_ROWS = 30
@@ -98,19 +114,32 @@ def read_release_csv(directory, filename, usecols=None):
     path = os.path.join(directory, filename)
     if not os.path.isfile(path):
         raise SystemExit("Missing release file: %s" % path)
-    frame = pd.read_csv(
-        path,
-        dtype=str,
-        keep_default_na=False,
-        na_values=[],
-        usecols=usecols,
-        low_memory=False,
-    )
-    frame.columns = [str(c) for c in frame.columns]
-    return frame
+    return read_str_csv(path, usecols=usecols)
 
 
-def load_release(directory):
+def read_withheld_uids(directory):
+    """uid -> reason for the records the publish filter withheld from this release.
+
+    Looks for the filter's log in internal/ (a packaged release) and then beside the
+    release files (a build directory). Empty when there is no log, as for every
+    release before v1.4. If the pre-filter matches file sits beside the log, the
+    organisations absorbed into a withheld main record are included too (the same
+    definition source alignment uses); without it only the main records are.
+    """
+    for folder in (os.path.join(directory, "internal"), directory):
+        path = os.path.join(folder, EXCLUDED_FILE)
+        if os.path.isfile(path):
+            log = read_str_csv(path, usecols=["uid", "reason"])
+            reasons = dict(zip(log["uid"], log["reason"]))
+            prefilter = os.path.join(folder, PREFILTER_MATCHES_FILE)
+            if os.path.isfile(prefilter):
+                for uid, into in absorbed_into_withheld(set(reasons), prefilter).items():
+                    reasons[uid] = "absorbed into withheld record %s" % into
+            return reasons
+    return {}
+
+
+def load_release(directory) -> dict:
     """Load the four release files of one release directory."""
     return {
         "spine": read_release_csv(directory, SPINE_FILE),
@@ -292,6 +321,9 @@ def section_spine_uids_removed(prior, new, out_dir):
         .rename(columns={"orgB_uid": "uid"})
     )
 
+    # Withheld main records, plus (when the pre-filter matches file is to hand) the
+    # organisations absorbed into them: see read_withheld_uids.
+    withheld = new.get("withheld", {})
     blank_only = set(blank["orgB_uid"]) | set(blank["orgA_uid"])
     elsewhere = set(filled["orgA_uid"]) | set(filled["uid"])
 
@@ -307,6 +339,8 @@ def section_spine_uids_removed(prior, new, out_dir):
             return "association only (blank-uid rows)"
         if row["uid"] in elsewhere:
             return "present in new matches, not as orgB"
+        if row["uid"] in withheld:
+            return WITHHELD_STATUS
         return "LOST"
 
     gone["status"] = gone.apply(classify, axis=1)
@@ -315,6 +349,8 @@ def section_spine_uids_removed(prior, new, out_dir):
         lambda r: (
             "absorbed into %s via %s" % (r["absorbed_into"], r["absorbing_match_types"])
             if r["status"] == "absorbed"
+            else "%s (%s)" % (WITHHELD_STATUS, withheld[r["uid"]])
+            if r["status"] == WITHHELD_STATUS
             else r["status"]
         ),
         axis=1,
@@ -349,10 +385,25 @@ def section_spine_uids_removed(prior, new, out_dir):
     lines.append("")
     lines.append(counter_table(Counter(out["status"]), "status"))
     lines.append("")
+    n_withheld = int((out["status"] == WITHHELD_STATUS).sum())
+    if n_withheld:
+        lines.append(
+            "%s uid(s) were deliberately withheld by the publish filter (main records are listed with "
+            "the reason in the new release's %s; the explanation column of spine-uids-removed.csv "
+            "repeats it, or names the withheld record the organisation was absorbed into)."
+            % (fmt_int(n_withheld), EXCLUDED_FILE)
+        )
+        lines.append("")
     if len(lost) == 0:
-        lines.append("**No LOST uids** - every departed uid is explained by the new match file.")
+        lines.append(
+            "**No LOST uids** - every departed uid is explained by the new match file%s."
+            % (" or the publish filter's log" if n_withheld else "")
+        )
     else:
-        lines.append("**WARNING: %s LOST uid(s)** - not explained by any new match row." % fmt_int(len(lost)))
+        lines.append(
+            "**WARNING: %s LOST uid(s)** - not explained by any new match row%s."
+            % (fmt_int(len(lost)), " or by the publish filter's log" if n_withheld else "")
+        )
         lines.append("")
         lines.append(frame_table(lost[["uid", "organisationname", "source_register", "removeddate"]]))
     lines.append("")
@@ -532,6 +583,18 @@ def _bridge_merges(prior, new, added_frame, out_dir):
     return "\n".join(text), out
 
 
+def new_match_types(prior_matches, new_matches):
+    """Match types present in the new release's matches file but absent from
+    the prior release's, in alphabetical order.
+
+    Derived from the two files themselves. (This used to be a fixed list
+    written for one release, which went stale: it kept naming types that
+    already existed and missed the genuinely new one.)
+    """
+    prior_types = set(prior_matches["match_type"])
+    return sorted(set(new_matches["match_type"]) - prior_types)
+
+
 def section_match_rows(prior, new, out_dir):
     """Whole-row added/removed match rows, split by match_type and uid prefix."""
     prior_counts = row_key_counts(prior["matches"], MATCH_COLS)
@@ -585,22 +648,25 @@ def section_match_rows(prior, new, out_dir):
 
     lines.append("### New match types introduced by this release")
     lines.append("")
-    prior_types = set(prior["matches"]["match_type"])
-    lines.append("| match_type | rows in new | present in prior? |")
-    lines.append("| --- | ---: | --- |")
+    lines.append("Match types found in the new release's matches file but not in the prior release's.")
+    lines.append("")
+    new_types = new_match_types(prior["matches"], new["matches"])
     new_type_counts = Counter(new["matches"]["match_type"])
-    for mtype in NEW_MATCH_TYPES:
-        lines.append(
-            "| %s | %s | %s |" % (mtype, fmt_int(new_type_counts.get(mtype, 0)), "yes" if mtype in prior_types else "no")
-        )
+    if new_types:
+        lines.append("| match_type | rows in new |")
+        lines.append("| --- | ---: |")
+        for mtype in new_types:
+            lines.append("| %s | %s |" % (mtype, fmt_int(new_type_counts[mtype])))
+    else:
+        lines.append("None: every match type in the new release was already present in the prior release.")
     lines.append("")
 
     lines.append("### Pre-existing match types: rows added / removed")
     lines.append("")
     lines.append("Rows carrying a match_type that already existed in the prior release, but whose row content is new.")
     lines.append("")
-    pre_added = added[~added["match_type"].isin(NEW_MATCH_TYPES)] if len(added) else added
-    pre_removed = removed[~removed["match_type"].isin(NEW_MATCH_TYPES)] if len(removed) else removed
+    pre_added = added[~added["match_type"].isin(new_types)] if len(added) else added
+    pre_removed = removed[~removed["match_type"].isin(new_types)] if len(removed) else removed
     lines.append(
         "Pre-existing-type rows added: **%s**; removed: **%s**" % (fmt_int(len(pre_added)), fmt_int(len(pre_removed)))
     )
@@ -1003,6 +1069,9 @@ def build_report(prior_dir, new_dir, out_dir):
     prior = load_release(prior_dir)
     print("Loading new release:   %s" % new_dir)
     new = load_release(new_dir)
+    # The withheld log explains departures from the prior release, so only the
+    # new release's log is read.
+    new["withheld"] = read_withheld_uids(new_dir)
 
     parts = ["# Spine release delta report", ""]
     parts.append("| | |")
