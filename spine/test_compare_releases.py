@@ -98,3 +98,40 @@ def test_withheld_uids_are_not_reported_as_lost(tmp_path):
     assert explanation["GB-COH-2"] == "withheld by publish filter (subtype)"
     assert "**WARNING: 1 LOST uid(s)**" in text
     assert "1 uid(s) were deliberately withheld by the publish filter" in text
+
+
+def test_uids_absorbed_into_a_withheld_record_are_not_reported_as_lost(tmp_path):
+    internal = tmp_path / "internal"
+    internal.mkdir()
+    (internal / "TSCS_spine.excluded.csv").write_text(
+        "uid,organisationname,reason\nGB-COH-2,DORMANT LTD,subtype\n", encoding="utf-8")
+    # before the filter ran, GB-COH-4 had been absorbed into the withheld GB-COH-2
+    (internal / "TSCS_spine.matches.prefilter.csv").write_text(
+        "uid,orgA_uid,orgB_uid,match_type\n"
+        "GB-COH-2,GB-COH-2,GB-COH-4,ftc\n"
+        "GB-CHC-1,GB-CHC-1,GB-COH-5,ftc\n", encoding="utf-8")
+
+    withheld = read_withheld_uids(str(tmp_path))
+    assert withheld == {"GB-COH-2": "subtype",
+                        "GB-COH-4": "absorbed into withheld record GB-COH-2"}
+
+    prior = {"spine": _spine(["GB-CHC-1", "GB-COH-2", "GB-COH-4"])}
+    new = {"spine": _spine(["GB-CHC-1"]), "matches": _matches([]), "withheld": withheld}
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    text, out = section_spine_uids_removed(prior, new, str(out_dir))
+
+    assert set(out["status"]) == {"withheld by publish filter"}
+    explanation = dict(zip(out["uid"], out["explanation"]))
+    assert explanation["GB-COH-4"] == (
+        "withheld by publish filter (absorbed into withheld record GB-COH-2)")
+    assert "**No LOST uids**" in text
+    assert "or the publish filter's log" in text
+
+
+def test_withheld_log_is_read_for_the_new_release_only(tmp_path, monkeypatch):
+    import spine.compare_releases as cr
+
+    monkeypatch.setattr(cr, "read_release_csv", lambda directory, filename, usecols=None: None)
+    assert "withheld" not in cr.load_release(str(tmp_path))

@@ -91,20 +91,22 @@ Validate an existing candidate:
 
 ```bash
 .tso/Scripts/python.exe cli.py validate-release \
-  ../public_spine_data/run-2026-07
+  <staging_dir>
 ```
 
 After updating and rendering the canonical HTML/PDF guidance, create a new
 exact-whitelist release directory:
 
 ```bash
-PYTHONUTF8=1 .tso/Scripts/python.exe cli.py prepare-release \
-  ../public_spine_data/run-2026-07 \
-  ../../docs/guidance/tcss-organisation-register-guidance.html \
-  ../../docs/guidance/tcss-organisation-register-guidance.pdf \
-  ../published-v1.0/LICENCE.txt \
-  ../published-v1.1-candidate
+PYTHONUTF8=1 .tso/Scripts/python.exe cli.py prepare-release <staging_dir> \
+    <path>/tcss-organisation-register-guidance.html \
+    <path>/tcss-organisation-register-guidance.pdf \
+    <path>/LICENCE.txt <new_package_dir>
 ```
+
+New releases go in `data/output/release-<version>/` (for example
+`data/output/release-v1.4-Dec2026/`), not under `code/`; use that as
+`<new_package_dir>`.
 
 Packaging validates the data and guidance again, copies only the four canonical
 CSVs, HTML, PDF, and licence, and creates a deterministic transport ZIP. It

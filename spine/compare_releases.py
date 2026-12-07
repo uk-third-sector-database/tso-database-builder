@@ -13,7 +13,9 @@ reproducible from published artefacts alone - with one optional extra: if the ne
 release directory holds the publish filter's log of withheld records
 (internal/TSCS_spine.excluded.csv in a packaged release, TSCS_spine.excluded.csv in
 a build directory), organisations that left the spine because they were deliberately
-withheld are reported as "withheld by publish filter" rather than LOST.
+withheld are reported as "withheld by publish filter" rather than LOST. If the
+pre-filter matches file (TSCS_spine.matches.prefilter.csv) sits in the same place,
+organisations absorbed into a withheld record are reported the same way.
 
 Usage:
     python compare_releases.py PRIOR_DIR NEW_DIR OUT_DIR
@@ -28,9 +30,9 @@ from collections import Counter
 import pandas as pd
 
 try:  # run as "python -m spine.compare_releases" or imported as a package
-    from spine.release_io import read_str_csv
+    from spine.release_io import absorbed_into_withheld, read_str_csv
 except ImportError:  # run as "python spine/compare_releases.py" (RUNBOOK usage)
-    from release_io import read_str_csv
+    from release_io import absorbed_into_withheld, read_str_csv
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -45,6 +47,9 @@ RELEASE_FILES = [SPINE_FILE, MATCHES_FILE, SUPP_FILE, SIC_FILE]
 
 # The publish filter's log of main records it withheld (optional).
 EXCLUDED_FILE = "TSCS_spine.excluded.csv"
+# The matches file as it stood before the filter (optional): shows which
+# organisations had been absorbed into a withheld main record.
+PREFILTER_MATCHES_FILE = "TSCS_spine.matches.prefilter.csv"
 WITHHELD_STATUS = "withheld by publish filter"
 
 # Longest prefixes first so that GB-COH-NI wins over GB-COH-.
@@ -113,25 +118,30 @@ def read_release_csv(directory, filename, usecols=None):
 
 
 def read_withheld_uids(directory):
-    """uid -> reason for the main records the publish filter withheld from this release.
+    """uid -> reason for the records the publish filter withheld from this release.
 
     Looks for the filter's log in internal/ (a packaged release) and then beside the
     release files (a build directory). Empty when there is no log, as for every
-    release before v1.4.
+    release before v1.4. If the pre-filter matches file sits beside the log, the
+    organisations absorbed into a withheld main record are included too (the same
+    definition source alignment uses); without it only the main records are.
     """
-    for path in (os.path.join(directory, "internal", EXCLUDED_FILE),
-                 os.path.join(directory, EXCLUDED_FILE)):
+    for folder in (os.path.join(directory, "internal"), directory):
+        path = os.path.join(folder, EXCLUDED_FILE)
         if os.path.isfile(path):
             log = read_str_csv(path, usecols=["uid", "reason"])
-            return dict(zip(log["uid"], log["reason"]))
+            reasons = dict(zip(log["uid"], log["reason"]))
+            prefilter = os.path.join(folder, PREFILTER_MATCHES_FILE)
+            if os.path.isfile(prefilter):
+                for uid, into in absorbed_into_withheld(set(reasons), prefilter).items():
+                    reasons[uid] = "absorbed into withheld record %s" % into
+            return reasons
     return {}
 
 
-def load_release(directory):
-    """Load the four release files of one release directory (and the optional log
-    of withheld records)."""
+def load_release(directory) -> dict:
+    """Load the four release files of one release directory."""
     return {
-        "withheld": read_withheld_uids(directory),
         "spine": read_release_csv(directory, SPINE_FILE),
         "matches": read_release_csv(directory, MATCHES_FILE),
         "supplementary": read_release_csv(directory, SUPP_FILE),
@@ -311,10 +321,8 @@ def section_spine_uids_removed(prior, new, out_dir):
         .rename(columns={"orgB_uid": "uid"})
     )
 
-    # ponytail: only withheld MAIN records are recognised (the log lists nothing else).
-    # A prior main record that the new build folded into a withheld record would still
-    # show as LOST; none exists in v1.4. If one appears, look it up in
-    # internal/TSCS_spine.matches.prefilter.csv.
+    # Withheld main records, plus (when the pre-filter matches file is to hand) the
+    # organisations absorbed into them: see read_withheld_uids.
     withheld = new.get("withheld", {})
     blank_only = set(blank["orgB_uid"]) | set(blank["orgA_uid"])
     elsewhere = set(filled["orgA_uid"]) | set(filled["uid"])
@@ -380,8 +388,9 @@ def section_spine_uids_removed(prior, new, out_dir):
     n_withheld = int((out["status"] == WITHHELD_STATUS).sum())
     if n_withheld:
         lines.append(
-            "%s uid(s) were deliberately withheld by the publish filter (listed with the reason in the "
-            "new release's %s; the explanation column of spine-uids-removed.csv repeats it)."
+            "%s uid(s) were deliberately withheld by the publish filter (main records are listed with "
+            "the reason in the new release's %s; the explanation column of spine-uids-removed.csv "
+            "repeats it, or names the withheld record the organisation was absorbed into)."
             % (fmt_int(n_withheld), EXCLUDED_FILE)
         )
         lines.append("")
@@ -393,7 +402,7 @@ def section_spine_uids_removed(prior, new, out_dir):
     else:
         lines.append(
             "**WARNING: %s LOST uid(s)** - not explained by any new match row%s."
-            % (fmt_int(len(lost)), " or by the publish filter's log" if withheld else "")
+            % (fmt_int(len(lost)), " or by the publish filter's log" if n_withheld else "")
         )
         lines.append("")
         lines.append(frame_table(lost[["uid", "organisationname", "source_register", "removeddate"]]))
@@ -1060,6 +1069,9 @@ def build_report(prior_dir, new_dir, out_dir):
     prior = load_release(prior_dir)
     print("Loading new release:   %s" % new_dir)
     new = load_release(new_dir)
+    # The withheld log explains departures from the prior release, so only the
+    # new release's log is read.
+    new["withheld"] = read_withheld_uids(new_dir)
 
     parts = ["# Spine release delta report", ""]
     parts.append("| | |")

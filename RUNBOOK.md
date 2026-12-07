@@ -831,7 +831,11 @@ Two points changed in v1.4:
   directory holds the filter's log — `internal/TSCS_spine.excluded.csv` in
   a packaged release, or `TSCS_spine.excluded.csv` in a build folder — the
   comparison reads it and gives those organisations the status "withheld
-  by publish filter", with the reason in `spine-uids-removed.csv`. LOST is
+  by publish filter", with the reason in `spine-uids-removed.csv`. If the
+  pre-filter matches file (`TSCS_spine.matches.prefilter.csv`) sits beside
+  the log, an organisation that had been absorbed into a withheld record
+  gets the same status, with "absorbed into withheld record <uid>" as its
+  reason; without that file only withheld main records count. LOST is
   then reserved for departures that nothing explains, which is still the
   thing to chase. (The first v1.4 comparison, run before this change,
   showed 63,220 LOST; all were withheld records.) Without the log — every
@@ -1447,3 +1451,10 @@ withheld, none LOST.
     pairs both charities are active and incorporated, and the main record
     is the newer charity number (e.g. 1127990 over 242766). R10 has no
     further test to choose between them.
+11. **A leftover temporary folder after `prepare-release` fails.** If
+    Dropbox keeps its lock on the package's temporary folder for longer
+    than the 30 seconds `prepare-release` retries for, the clean-up that
+    follows (`shutil.rmtree(..., ignore_errors=True)` in
+    `spine/release.py`) silently leaves a hidden `.tmp` folder in the
+    output folder. Report the leftover folder to the user instead of
+    ignoring the failure.

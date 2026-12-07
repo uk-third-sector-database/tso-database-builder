@@ -48,7 +48,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, Mapping, Sequence, TextIO
 
-from spine.release_io import read_str_csv
+from spine.release_io import read_str_csv, withdrawn_uids_from_files
 
 
 class SourceAlignmentInputError(ValueError):
@@ -963,8 +963,6 @@ def main(
         return 2
     withheld_uids: frozenset = frozenset()
     if args.excluded is not None:
-        from spine.publish_filter import withdrawn_uids_from_files
-
         try:
             withheld_uids = withdrawn_uids_from_files(
                 args.excluded, args.prefilter_matches

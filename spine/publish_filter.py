@@ -54,6 +54,7 @@ from spine.release_io import (
     read_sic,
     read_spine,
     read_supplementary,
+    withdrawn_uids_from_files,  # noqa: F401 - moved to release_io; still importable from here
     write_rows_to_temp,
     write_spine,
 )
@@ -315,23 +316,6 @@ def apply_publish_filter(spine: pd.DataFrame, matches: pd.DataFrame,
     }
     return FilterResult(kept_spine, kept_matches, kept_supplementary, kept_sic,
                         excluded, counts, frozenset(withdrawn))
-
-
-def withdrawn_uids_from_files(excluded_csv, prefilter_matches_csv) -> frozenset:
-    '''The uids the filter took out of a release, rebuilt from its two
-    by-products: the review log (excluded main records) and the pre-filter
-    matches file (the organisations absorbed into them). Slightly wider than
-    ``FilterResult.withdrawn_uids`` only in that an absorbed organisation is
-    listed even if another published record still links to it.'''
-    excluded = set(read_spine(excluded_csv, usecols=["uid"])["uid"])
-    matches = read_matches(prefilter_matches_csv,
-                           usecols=["uid", "orgA_uid", "orgB_uid"])
-    absorbed = matches[matches["uid"].isin(excluded)]
-    withdrawn = set(excluded)
-    withdrawn.update(absorbed["orgA_uid"])
-    withdrawn.update(absorbed["orgB_uid"])
-    withdrawn.discard("")
-    return frozenset(withdrawn)
 
 
 # ---------------------------------------------------------------------------

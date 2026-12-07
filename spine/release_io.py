@@ -30,7 +30,7 @@ from __future__ import annotations
 import csv
 import os
 import tempfile
-from typing import Iterable, List, Sequence, Tuple
+from typing import Dict, Iterable, List, Sequence, Tuple
 
 import pandas as pd
 
@@ -89,6 +89,43 @@ def read_spine_for_classification(path) -> pd.DataFrame:
     spine from this table, and the published bytes depend on this exact call.
     """
     return pd.read_csv(path, low_memory=False)
+
+
+# ---------------------------------------------------------------------------
+# What the publish filter took out of a release
+# ---------------------------------------------------------------------------
+
+
+def absorbed_into_withheld(excluded_uids, prefilter_matches_csv) -> Dict[str, str]:
+    """Organisations that left a release only because the main record they
+    were absorbed into was withheld by the publish filter.
+
+    Returns uid -> the withheld main record(s) it was absorbed into ("; "
+    between them if more than one), read from the pre-filter matches file.
+    The withheld main records themselves are not included.
+    """
+    excluded_uids = set(excluded_uids)
+    matches = read_matches(prefilter_matches_csv,
+                           usecols=["uid", "orgA_uid", "orgB_uid"])
+    rows = matches[matches["uid"].isin(list(excluded_uids))]
+    absorbed_into: Dict[str, set] = {}
+    for uid, org_a, org_b in zip(rows["uid"], rows["orgA_uid"], rows["orgB_uid"]):
+        for member in (org_a, org_b):
+            if member and member not in excluded_uids:
+                absorbed_into.setdefault(member, set()).add(uid)
+    return {member: "; ".join(sorted(uids)) for member, uids in absorbed_into.items()}
+
+
+def withdrawn_uids_from_files(excluded_csv, prefilter_matches_csv) -> frozenset:
+    """The uids the filter took out of a release, rebuilt from its two
+    by-products: the review log (excluded main records) and the pre-filter
+    matches file (the organisations absorbed into them). Slightly wider than
+    publish_filter's ``FilterResult.withdrawn_uids`` only in that an absorbed
+    organisation is listed even if another published record still links to it."""
+    withdrawn = set(read_spine(excluded_csv, usecols=["uid"])["uid"])
+    withdrawn.update(absorbed_into_withheld(withdrawn, prefilter_matches_csv))
+    withdrawn.discard("")
+    return frozenset(withdrawn)
 
 
 # ---------------------------------------------------------------------------
